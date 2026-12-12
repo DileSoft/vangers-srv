@@ -6,6 +6,7 @@ use ::tracing::info;
 use crate::Server;
 use crate::client::ClientID;
 use crate::game::World;
+use crate::mod_entity::codec as entity_codec;
 use crate::player::Status as PlayerStatus;
 use crate::protocol::{Action, Packet};
 use crate::utils::{slice_le_to_i16, slice_le_to_i32};
@@ -194,6 +195,18 @@ impl OnUpdate_SetWorld for Server {
 
         self.notify_player(client_id, &snapshot_end);
 
+        if self
+            .clients
+            .iter()
+            .any(|client| client.id == client_id && client.supports_entities)
+        {
+            if let Some(game) = self.get_game_by_clientid(client_id) {
+                for packet in entity_snapshot_packets(game, u16::from(world_id)) {
+                    self.notify_player(client_id, &packet);
+                }
+            }
+        }
+
         info!(
             action = "SET_WORLD summary",
             packet_sender = client_id,
@@ -210,6 +223,15 @@ impl OnUpdate_SetWorld for Server {
 
         Ok(OnUpdateOk::Complete)
     }
+}
+
+fn entity_snapshot_packets(game: &crate::game::Game, world: u16) -> Vec<Packet> {
+    game.mod_entities
+        .snapshot(world)
+        .into_iter()
+        .map(entity_codec::serialize_entity)
+        .map(|data| Packet::new(Action::ENTITY_SNAPSHOT, &data))
+        .collect()
 }
 
 fn world_snapshot_order(vanject: &Vanject) -> u8 {
@@ -247,6 +269,8 @@ fn should_include_in_world_snapshot(
 mod tests {
     use super::*;
     use crate::game::{Game, World};
+    use crate::game_config::{FieldValue, GameConfigField};
+    use crate::mod_entity::{EntityType, EntityTypeRegistry};
     use crate::player::Player;
     use crate::vanject::{NID, Vanject};
 
@@ -525,5 +549,37 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn entity_snapshot_only_contains_the_requested_world() {
+        let mut game = Game::new(1);
+        game.entity_types = Some(
+            EntityTypeRegistry::seal(vec![EntityType {
+                name: "example:beacon".to_owned(),
+                version: 1,
+                flags: 0,
+            }])
+            .unwrap(),
+        );
+        let types = game.entity_types.as_ref().unwrap();
+        let state = vec![GameConfigField {
+            name: "index".to_owned(),
+            value: FieldValue::Int(1),
+        }];
+        game.mod_entities
+            .create(types, 0, 1, 1, 4, 10, 20, 3, state.clone())
+            .unwrap();
+        game.mod_entities
+            .create(types, 0, 1, 1, 5, 30, 40, 3, state)
+            .unwrap();
+
+        let packets = entity_snapshot_packets(&game, 4);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].action, Action::ENTITY_SNAPSHOT);
+        assert_eq!(
+            entity_codec::parse_entity(&packets[0].data).unwrap().world,
+            4
+        );
     }
 }

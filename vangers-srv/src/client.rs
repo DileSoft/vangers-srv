@@ -11,6 +11,7 @@ use ::tokio::sync::{
 use ::tracing::{error, info, trace, warn};
 
 use super::protocol::*;
+use crate::mod_entity::EntityTypeRegistry;
 use crate::mod_manifest::ModManifest;
 
 const HS_IN: &[u8] = b"Vivat Sicher, Rock'n'Roll forever!!!";
@@ -50,7 +51,9 @@ pub struct Client {
     pub unicode_text: bool,
     pub supports_mods: bool,
     pub supports_game_config: bool,
+    pub supports_entities: bool,
     pub mod_manifest: ModManifest,
+    pub pending_entity_types: Option<EntityTypeRegistry>,
     tx_server: mpsc::Sender<MpscData>,
     tx_client: mpsc::Sender<Vec<u8>>,
     latest_server_time: LatestServerTimeSlot,
@@ -372,7 +375,9 @@ impl Client {
             unicode_text: false,
             supports_mods: false,
             supports_game_config: false,
+            supports_entities: false,
             mod_manifest: ModManifest::default(),
+            pending_entity_types: None,
             id,
             connection: Connection::Connected,
             tx_server: tx,
@@ -725,7 +730,9 @@ pub(crate) fn test_client_with_id(id: ClientID) -> Client {
         unicode_text: false,
         supports_mods: true,
         supports_game_config: true,
+        supports_entities: true,
         mod_manifest: ModManifest::default(),
+        pending_entity_types: None,
         tx_server,
         tx_client,
         latest_server_time: Arc::new(Mutex::new(None)),
@@ -760,7 +767,9 @@ mod tests {
                 unicode_text: false,
                 supports_mods: false,
                 supports_game_config: false,
+                supports_entities: false,
                 mod_manifest: ModManifest::default(),
+                pending_entity_types: None,
                 tx_server,
                 tx_client,
                 latest_server_time: Arc::new(Mutex::new(None)),

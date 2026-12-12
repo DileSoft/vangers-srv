@@ -18,6 +18,8 @@ pub enum AttachToGameError {
     Full(u32),
     #[error("game `{0}` uses a different mod manifest")]
     ModManifestMismatch(u32),
+    #[error("game `{0}` uses a different entity type registry")]
+    EntityTypeMismatch(u32),
 }
 
 #[allow(non_camel_case_types)]
@@ -48,6 +50,11 @@ impl OnUpdate_AttachToGame for Server {
             .find(|client| client.id == client_id)
             .map(|client| client.mod_manifest.clone())
             .unwrap_or_default();
+        let client_entity_types = self
+            .clients
+            .iter()
+            .find(|client| client.id == client_id)
+            .and_then(|client| client.pending_entity_types.clone());
 
         let gmid = match requested_game_id {
             0 => {
@@ -65,8 +72,19 @@ impl OnUpdate_AttachToGame for Server {
 
         if is_new_game {
             game.mod_manifest = client_manifest;
-        } else if !game.mod_manifest.same_content(&client_manifest) {
-            return Err(AttachToGameError::ModManifestMismatch(game.id).into());
+            game.entity_types = client_entity_types;
+        } else {
+            if !game.mod_manifest.same_content(&client_manifest) {
+                return Err(AttachToGameError::ModManifestMismatch(game.id).into());
+            }
+            let same_types = match (&game.entity_types, &client_entity_types) {
+                (Some(current), Some(offered)) => current.same_content(offered),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_types {
+                return Err(AttachToGameError::EntityTypeMismatch(game.id).into());
+            }
         }
 
         let player_id = match game.attach_player(Player::new(client_id)) {

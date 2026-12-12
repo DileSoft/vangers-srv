@@ -427,6 +427,19 @@ pub mod codec {
         })
     }
 
+    pub fn serialize_create(request: &EntityCreateRequest) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_u32(&mut out, request.client_seq);
+        put_u16(&mut out, request.type_symbol);
+        put_u16(&mut out, request.type_version);
+        put_u16(&mut out, request.world);
+        put_i32(&mut out, request.x);
+        put_i32(&mut out, request.y);
+        put_i16(&mut out, request.radius);
+        put_fields(&mut out, &request.state);
+        out
+    }
+
     pub fn parse_create(data: &[u8]) -> Result<EntityCreateRequest, CodecError> {
         let mut cursor = Cursor::new(data);
         let client_seq = cursor.u32()?;
@@ -450,6 +463,17 @@ pub mod codec {
         })
     }
 
+    pub fn serialize_update(request: &EntityUpdateRequest) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_u64(&mut out, request.id.to_u64());
+        put_u32(&mut out, request.revision);
+        put_i32(&mut out, request.x);
+        put_i32(&mut out, request.y);
+        put_i16(&mut out, request.radius);
+        put_fields(&mut out, &request.state);
+        out
+    }
+
     pub fn parse_update(data: &[u8]) -> Result<EntityUpdateRequest, CodecError> {
         let mut cursor = Cursor::new(data);
         let id = EntityId::from_u64(cursor.u64()?);
@@ -467,6 +491,10 @@ pub mod codec {
             radius,
             state,
         })
+    }
+
+    pub fn serialize_delete(request: EntityDeleteRequest) -> Vec<u8> {
+        request.id.to_u64().to_le_bytes().to_vec()
     }
 
     pub fn parse_delete(data: &[u8]) -> Result<EntityDeleteRequest, CodecError> {

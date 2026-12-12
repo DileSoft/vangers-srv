@@ -51,6 +51,10 @@ pub enum Action {
     ITEM_TRANSFER = 0x96,
     MOD_MANIFEST = 0x97,
     GAME_CONFIG_QUERY = 0x98,
+    ENTITY_TYPES = 0x99,
+    ENTITY_CREATE = 0x9A,
+    ENTITY_UPDATE = 0x9B,
+    ENTITY_DELETE = 0x9C,
 
     // response to client
     GAMES_LIST_RESPONSE = 0xC1,
@@ -75,6 +79,11 @@ pub enum Action {
     ITEM_REMOVED = 0xD9,
     MOD_MANIFEST_ACK = 0xDA,
     GAME_CONFIG_RESPONSE = 0xDB,
+    ENTITY_TYPES_ACK = 0xDC,
+    ENTITY_CREATED = 0xDD,
+    ENTITY_UPDATED = 0xDE,
+    ENTITY_REMOVED = 0xDF,
+    ENTITY_SNAPSHOT = 0xE0,
     Z_TIME_RESPONSE = 0xE3,
 }
 

@@ -3,6 +3,10 @@ mod close_socket;
 mod create_object;
 mod delete_object;
 mod direct_sending;
+mod entity_create;
+mod entity_delete;
+mod entity_types;
+mod entity_update;
 mod game_config_query;
 mod games_list_query;
 mod get_game_data;
@@ -25,6 +29,10 @@ pub(crate) use close_socket::*;
 use create_object::*;
 use delete_object::*;
 use direct_sending::*;
+use entity_create::*;
+use entity_delete::*;
+use entity_types::*;
+use entity_update::*;
 use game_config_query::*;
 use games_list_query::*;
 use get_game_data::*;
@@ -66,6 +74,16 @@ pub enum OnUpdateError {
     ModManifestError(#[from] ModManifestHandlerError),
     #[error("GameConfigQueryError: {0}")]
     GameConfigQueryError(#[from] GameConfigQueryError),
+    #[error("EntityTypesError: {0}")]
+    EntityTypesError(#[from] EntityTypesError),
+    #[error("EntityCreateError: {0}")]
+    EntityCreateError(#[from] EntityCreateError),
+    #[error("EntityUpdateError: {0}")]
+    EntityUpdateError(#[from] EntityUpdateError),
+    #[error("EntityDeleteError: {0}")]
+    EntityDeleteError(#[from] EntityDeleteError),
+    #[error("EntityStoreError: {0}")]
+    EntityStoreError(#[from] crate::mod_entity::EntityStoreError),
     #[error("SetPlayerDataError: {0}")]
     SetPlayerDataError(#[from] SetPlayerDataError),
     #[error("SetPositionError: {0}")]
@@ -144,6 +162,10 @@ impl OnUpdate for Server {
             Action::RESTORE_CONNECTION => self.restore_connection(&packet, client_id),
             Action::MOD_MANIFEST => self.mod_manifest(&packet, client_id),
             Action::GAME_CONFIG_QUERY => self.game_config_query(&packet, client_id),
+            Action::ENTITY_TYPES => self.entity_types(&packet, client_id),
+            Action::ENTITY_CREATE => self.entity_create(&packet, client_id),
+            Action::ENTITY_UPDATE => self.entity_update(&packet, client_id),
+            Action::ENTITY_DELETE => self.entity_delete(&packet, client_id),
             Action::SERVER_TIME_QUERY => self.server_time_query(&packet, client_id),
             Action::GAMES_LIST_QUERY => self.games_list_query(&packet, client_id),
             Action::TOP_LIST_QUERY => self.top_list_query(&packet, client_id),
