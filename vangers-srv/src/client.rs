@@ -11,6 +11,7 @@ use ::tokio::sync::{
 use ::tracing::{error, info, trace, warn};
 
 use super::protocol::*;
+use crate::mod_manifest::ModManifest;
 
 const HS_IN: &[u8] = b"Vivat Sicher, Rock'n'Roll forever!!!";
 const HS_OUT: &[u8] = b"Enter, my son, please...";
@@ -47,6 +48,8 @@ pub struct Client {
     pub connection: Connection,
     pub protocol: u8,
     pub unicode_text: bool,
+    pub supports_mods: bool,
+    pub mod_manifest: ModManifest,
     tx_server: mpsc::Sender<MpscData>,
     tx_client: mpsc::Sender<Vec<u8>>,
     latest_server_time: LatestServerTimeSlot,
@@ -366,6 +369,8 @@ impl Client {
         let client = Self {
             protocol: 0,
             unicode_text: false,
+            supports_mods: false,
+            mod_manifest: ModManifest::default(),
             id,
             connection: Connection::Connected,
             tx_server: tx,
@@ -708,6 +713,27 @@ async fn send_handshake_response(stream: &mut TcpStream, protocol_version: u8) -
 }
 
 #[cfg(test)]
+pub(crate) fn test_client_with_id(id: ClientID) -> Client {
+    let (tx_server, _rx_server) = mpsc::channel::<MpscData>(1);
+    let (tx_client, _rx_client) = mpsc::channel::<Vec<u8>>(1);
+    Client {
+        id,
+        connection: Connection::Connected,
+        protocol: PROTOCOL_VERSION,
+        unicode_text: false,
+        supports_mods: true,
+        mod_manifest: ModManifest::default(),
+        tx_server,
+        tx_client,
+        latest_server_time: Arc::new(Mutex::new(None)),
+        latest_server_time_notify: Arc::new(Notify::new()),
+        latest_object_updates: Arc::new(Mutex::new(LatestObjectUpdates::default())),
+        latest_object_updates_notify: Arc::new(Notify::new()),
+        network_stats: Arc::new(Mutex::new(ClientNetworkStats::default())),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
@@ -729,6 +755,8 @@ mod tests {
                 connection: Connection::Connected,
                 protocol: PROTOCOL_VERSION,
                 unicode_text: false,
+                supports_mods: false,
+                mod_manifest: ModManifest::default(),
                 tx_server,
                 tx_client,
                 latest_server_time: Arc::new(Mutex::new(None)),

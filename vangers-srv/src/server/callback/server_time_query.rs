@@ -21,15 +21,21 @@ impl OnUpdate_ServerTimeQuery for Server {
         client_id: ClientID,
     ) -> Result<OnUpdateOk, OnUpdateError> {
         let mut data = (self.uptime() * 256).to_le_bytes().to_vec();
-        let capability = crate::network_text::CAPABILITY;
-        if packet.data == capability && self.get_game_by_clientid(client_id).is_none() {
+        let (wants_utf8, wants_mods) = requested_capabilities(&packet.data);
+        if self.get_game_by_clientid(client_id).is_none() {
             if let Some(client) = self
                 .clients
                 .iter_mut()
                 .find(|client| client.id == client_id)
             {
-                client.unicode_text = true;
-                data.extend_from_slice(capability);
+                if wants_utf8 {
+                    client.unicode_text = true;
+                    data.extend_from_slice(crate::network_text::CAPABILITY);
+                }
+                if wants_mods {
+                    client.supports_mods = true;
+                    data.extend_from_slice(crate::mod_manifest::CAPABILITY);
+                }
             }
         }
 
@@ -37,5 +43,41 @@ impl OnUpdate_ServerTimeQuery for Server {
             .create_answer(data)
             .map(OnUpdateOk::Response)
             .ok_or(OnUpdateError::ResponsePacketTypeNotExist(packet.action))
+    }
+}
+
+fn requested_capabilities(data: &[u8]) -> (bool, bool) {
+    let mut utf8 = false;
+    let mut mods = false;
+    for capability in data.split(|byte| *byte == b',') {
+        if capability == crate::network_text::CAPABILITY {
+            utf8 = true;
+        } else if capability == crate::mod_manifest::CAPABILITY {
+            mods = true;
+        }
+    }
+    (utf8, mods)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_list_is_parsed_exactly() {
+        assert_eq!(requested_capabilities(b""), (false, false));
+        assert_eq!(
+            requested_capabilities(crate::network_text::CAPABILITY),
+            (true, false)
+        );
+        assert_eq!(
+            requested_capabilities(crate::mod_manifest::CAPABILITY),
+            (false, true)
+        );
+        assert_eq!(
+            requested_capabilities(b"VANGERS-UTF8/1,VANGERS-MODS/1"),
+            (true, true)
+        );
+        assert_eq!(requested_capabilities(b"VANGERS-MODS/10"), (false, false));
     }
 }

@@ -34,6 +34,24 @@ impl OnUpdate_RestoreConnection for Server {
         let game_id = slice_le_to_i32(&packet.data[..4]) as u32;
         let player_id = packet.data[4];
 
+        let client_manifest = self
+            .clients
+            .iter()
+            .find(|client| client.id == client_id)
+            .map(|client| client.mod_manifest.clone())
+            .unwrap_or_default();
+        let manifest_matches = self
+            .games
+            .get(&game_id)
+            .map(|game| game.mod_manifest.same_content(&client_manifest))
+            .unwrap_or(false);
+        if !manifest_matches {
+            return Ok(OnUpdateOk::Response(Packet::new(
+                Action::RESTORE_CONNECTION_RESPONSE,
+                &[0],
+            )));
+        }
+
         let restored_client_id = self
             .games
             .get_mut_game_by_id(game_id)

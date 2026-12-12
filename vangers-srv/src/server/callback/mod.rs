@@ -7,6 +7,7 @@ mod games_list_query;
 mod get_game_data;
 mod item_transfer;
 mod leave_world;
+mod mod_manifest;
 mod register_name;
 mod restore_connection;
 mod server_time_query;
@@ -27,6 +28,7 @@ use games_list_query::*;
 use get_game_data::*;
 use item_transfer::*;
 use leave_world::*;
+use mod_manifest::*;
 use register_name::*;
 use restore_connection::*;
 use server_time_query::*;
@@ -58,6 +60,8 @@ pub enum OnUpdateError {
     RegisterNameError(#[from] RegisterNameError),
     #[error("RestoreConnectionError: {0}")]
     RestoreConnectionError(#[from] RestoreConnectionError),
+    #[error("ModManifestError: {0}")]
+    ModManifestError(#[from] ModManifestHandlerError),
     #[error("SetPlayerDataError: {0}")]
     SetPlayerDataError(#[from] SetPlayerDataError),
     #[error("SetPositionError: {0}")]
@@ -134,6 +138,7 @@ impl OnUpdate for Server {
         let result = match packet.action {
             Action::ATTACH_TO_GAME => self.attach_to_game(&packet, client_id),
             Action::RESTORE_CONNECTION => self.restore_connection(&packet, client_id),
+            Action::MOD_MANIFEST => self.mod_manifest(&packet, client_id),
             Action::SERVER_TIME_QUERY => self.server_time_query(&packet, client_id),
             Action::GAMES_LIST_QUERY => self.games_list_query(&packet, client_id),
             Action::TOP_LIST_QUERY => self.top_list_query(&packet, client_id),

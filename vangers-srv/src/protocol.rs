@@ -49,6 +49,7 @@ pub enum Action {
     SET_PLAYER_DATA = 0x94,
     DIRECT_SENDING = 0x95,
     ITEM_TRANSFER = 0x96,
+    MOD_MANIFEST = 0x97,
 
     // response to client
     GAMES_LIST_RESPONSE = 0xC1,
@@ -71,6 +72,7 @@ pub enum Action {
     WORLD_SNAPSHOT_END = 0xD7,
     ITEM_STATE = 0xD8,
     ITEM_REMOVED = 0xD9,
+    MOD_MANIFEST_ACK = 0xDA,
     Z_TIME_RESPONSE = 0xE3,
 }
 

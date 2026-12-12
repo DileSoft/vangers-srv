@@ -5,6 +5,7 @@ use std::ffi::CStr;
 use std::rc::Rc;
 
 use crate::client::ClientID;
+use crate::mod_manifest::ModManifest;
 use crate::player::{Player, Status as PlayerStatus};
 use crate::protocol::{NetTransportReceive, NetTransportSend};
 use crate::utils::Uptime;
@@ -28,6 +29,7 @@ pub struct Game {
     pub worlds: Vec<Rc<RefCell<World>>>,
     pub birth_time: Uptime,
     pub config: Option<Config>,
+    pub mod_manifest: ModManifest,
     pub vanjects: HashMap<i32, Vanject>,
     // Bitwise field. Used to marks which players' ids already taken.
     // Each bit marks its own player.
@@ -68,6 +70,7 @@ impl Game {
             worlds: vec![],
             birth_time: Uptime::new(),
             config: None, // used_players_ids: 0,
+            mod_manifest: ModManifest::default(),
             vanjects: HashMap::new(),
         }
     }

@@ -16,6 +16,8 @@ pub enum AttachToGameError {
     IdEmpty,
     #[error("game have no free player slots")]
     Full(u32),
+    #[error("game `{0}` uses a different mod manifest")]
+    ModManifestMismatch(u32),
 }
 
 #[allow(non_camel_case_types)]
@@ -38,7 +40,16 @@ impl OnUpdate_AttachToGame for Server {
             return Err(AttachToGameError::IdEmpty.into());
         }
 
-        let gmid = match slice_le_to_i32(&packet.data) {
+        let requested_game_id = slice_le_to_i32(&packet.data);
+        let is_new_game = requested_game_id == 0;
+        let client_manifest = self
+            .clients
+            .iter()
+            .find(|client| client.id == client_id)
+            .map(|client| client.mod_manifest.clone())
+            .unwrap_or_default();
+
+        let gmid = match requested_game_id {
             0 => {
                 let gmid = self.get_game_uniq_id();
                 self.games.create(gmid).ok();
@@ -51,6 +62,12 @@ impl OnUpdate_AttachToGame for Server {
             Some(game) => game,
             None => return Err(AttachToGameError::NotExists(gmid as u32).into()),
         };
+
+        if is_new_game {
+            game.mod_manifest = client_manifest;
+        } else if !game.mod_manifest.same_content(&client_manifest) {
+            return Err(AttachToGameError::ModManifestMismatch(game.id).into());
+        }
 
         let player_id = match game.attach_player(Player::new(client_id)) {
             None => return Err(AttachToGameError::Full(game.id).into()),
@@ -116,5 +133,54 @@ impl OnUpdate_AttachToGame for Server {
             .for_each(|packet| self.notify_player(client_id, packet));
 
         Ok(OnUpdateOk::Complete)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::Game;
+    use crate::mod_manifest::{ModEntry, ModManifest};
+
+    fn manifest(name: &str, version: &str, content_hash: u64) -> ModManifest {
+        ModManifest::new(0, vec![ModEntry::new(name, version, content_hash, 0)])
+    }
+
+    #[test]
+    fn new_game_freezes_the_attached_client_manifest() {
+        let mut srv = Server::new(Default::default());
+        let mut client = crate::client::test_client_with_id(5);
+        client.mod_manifest = manifest("example:snake", "1.0.0", 7);
+        let expected = client.mod_manifest.clone();
+        srv.clients.push(client);
+
+        let packet = Packet::new(Action::ATTACH_TO_GAME, &0i32.to_le_bytes());
+        assert!(matches!(
+            srv.attach_to_game(&packet, 5),
+            Ok(OnUpdateOk::Complete)
+        ));
+
+        let game = srv.get_game_by_clientid(5).unwrap();
+        assert_eq!(game.mod_manifest, expected);
+    }
+
+    #[test]
+    fn existing_game_rejects_a_different_manifest() {
+        let mut srv = Server::new(Default::default());
+        let mut client = crate::client::test_client_with_id(5);
+        client.mod_manifest = manifest("example:snake", "2.0.0", 8);
+        srv.clients.push(client);
+
+        let mut game = Game::new(1);
+        game.mod_manifest = manifest("example:snake", "1.0.0", 7);
+        srv.games.insert(1, game);
+
+        let packet = Packet::new(Action::ATTACH_TO_GAME, &1i32.to_le_bytes());
+        let error = srv.attach_to_game(&packet, 5).unwrap_err();
+        assert!(matches!(
+            error,
+            OnUpdateError::AttachToGameError(AttachToGameError::ModManifestMismatch(1))
+        ));
+        assert!(srv.get_game_by_clientid(5).is_none());
     }
 }
