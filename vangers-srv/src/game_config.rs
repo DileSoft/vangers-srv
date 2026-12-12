@@ -24,7 +24,7 @@ pub enum FieldValue {
 }
 
 impl FieldValue {
-    fn type_tag(&self) -> u8 {
+    pub fn type_tag(&self) -> u8 {
         match self {
             Self::Int(_) => 1,
             Self::Bool(_) => 2,
@@ -32,7 +32,7 @@ impl FieldValue {
         }
     }
 
-    fn as_i64(&self) -> i64 {
+    pub fn as_i64(&self) -> i64 {
         match self {
             Self::Int(value) => *value,
             Self::Bool(value) => i64::from(*value),
@@ -40,7 +40,7 @@ impl FieldValue {
         }
     }
 
-    fn as_text(&self) -> &str {
+    pub fn as_text(&self) -> &str {
         match self {
             Self::Text(value) => value,
             _ => "",

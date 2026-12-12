@@ -7,12 +7,35 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::game_config::GameConfigField;
+use crate::game_config::{FieldValue, GameConfigField};
 
 pub const MAX_ENTITY_TYPES: usize = 256;
 pub const MAX_ENTITIES: usize = 4096;
 pub const MAX_STATE_FIELDS: usize = 64;
 pub const MAX_TYPE_NAME_LEN: usize = 96;
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(FNV_PRIME);
+    }
+}
+
+fn hash_u8(hash: &mut u64, value: u8) {
+    hash_bytes(hash, &[value]);
+}
+
+fn hash_u16(hash: &mut u64, value: u16) {
+    hash_bytes(hash, &value.to_le_bytes());
+}
+
+fn hash_string(hash: &mut u64, value: &str) {
+    hash_u16(hash, value.len() as u16);
+    hash_bytes(hash, value.as_bytes());
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EntityId {
@@ -86,6 +109,21 @@ impl EntityTypeRegistry {
 
     pub fn symbol(&self, name: &str) -> Option<u16> {
         self.by_name.get(name).copied()
+    }
+
+    pub fn hash(&self) -> u64 {
+        let mut hash = FNV_OFFSET;
+        hash_u16(&mut hash, self.types.len() as u16);
+        for entity_type in &self.types {
+            hash_string(&mut hash, &entity_type.name);
+            hash_u16(&mut hash, entity_type.version);
+            hash_u8(&mut hash, entity_type.flags);
+        }
+        hash
+    }
+
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.types == other.types
     }
 
     pub fn get(&self, symbol: u16) -> Option<&EntityType> {
@@ -279,6 +317,334 @@ fn validate_state(state: &[GameConfigField]) -> Result<(), EntityStoreError> {
     Ok(())
 }
 
+pub mod codec {
+    use super::*;
+
+    pub const CAPABILITY: &[u8] = b"VANGERS-ENTITIES/1";
+    pub const MAX_FIELD_NAME_LEN: usize = 96;
+    pub const MAX_FIELD_TEXT_LEN: usize = 256;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct EntityCreateRequest {
+        pub client_seq: u32,
+        pub type_symbol: u16,
+        pub type_version: u16,
+        pub world: u16,
+        pub x: i32,
+        pub y: i32,
+        pub radius: i16,
+        pub state: Vec<GameConfigField>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct EntityUpdateRequest {
+        pub id: EntityId,
+        pub revision: u32,
+        pub x: i32,
+        pub y: i32,
+        pub radius: i16,
+        pub state: Vec<GameConfigField>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct EntityDeleteRequest {
+        pub id: EntityId,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct EntityTypeAck {
+        pub status: u8,
+        pub count: u16,
+        pub hash: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, ::thiserror::Error)]
+    pub enum CodecError {
+        #[error("payload is truncated")]
+        Truncated,
+        #[error("value is out of range")]
+        OutOfRange,
+        #[error("trailing bytes")]
+        TrailingBytes,
+        #[error("unknown field type tag {0}")]
+        UnknownFieldType(u8),
+        #[error("too many fields: {0}")]
+        TooManyFields(usize),
+        #[error("invalid entity type registry: {0}")]
+        InvalidTypes(String),
+    }
+
+    pub fn serialize_types(registry: &EntityTypeRegistry) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_u16(&mut out, registry.types.len() as u16);
+        for entity_type in &registry.types {
+            put_string(&mut out, &entity_type.name);
+            put_u16(&mut out, entity_type.version);
+            out.push(entity_type.flags);
+        }
+        out
+    }
+
+    pub fn parse_types(data: &[u8]) -> Result<EntityTypeRegistry, CodecError> {
+        let mut cursor = Cursor::new(data);
+        let count = cursor.u16()? as usize;
+        if count > MAX_ENTITY_TYPES {
+            return Err(CodecError::TooManyFields(count));
+        }
+        let mut types = Vec::with_capacity(count);
+        for _ in 0..count {
+            let name = cursor.string(MAX_TYPE_NAME_LEN)?;
+            let version = cursor.u16()?;
+            let flags = cursor.u8()?;
+            types.push(EntityType {
+                name,
+                version,
+                flags,
+            });
+        }
+        cursor.finish()?;
+        EntityTypeRegistry::seal(types).map_err(|error| CodecError::InvalidTypes(error.to_string()))
+    }
+
+    pub fn serialize_type_ack(ack: EntityTypeAck) -> Vec<u8> {
+        let mut out = Vec::with_capacity(11);
+        out.push(ack.status);
+        put_u16(&mut out, ack.count);
+        put_u64(&mut out, ack.hash);
+        out
+    }
+
+    pub fn parse_type_ack(data: &[u8]) -> Result<EntityTypeAck, CodecError> {
+        let mut cursor = Cursor::new(data);
+        let status = cursor.u8()?;
+        let count = cursor.u16()?;
+        let hash = cursor.u64()?;
+        cursor.finish()?;
+        Ok(EntityTypeAck {
+            status,
+            count,
+            hash,
+        })
+    }
+
+    pub fn parse_create(data: &[u8]) -> Result<EntityCreateRequest, CodecError> {
+        let mut cursor = Cursor::new(data);
+        let client_seq = cursor.u32()?;
+        let type_symbol = cursor.u16()?;
+        let type_version = cursor.u16()?;
+        let world = cursor.u16()?;
+        let x = cursor.i32()?;
+        let y = cursor.i32()?;
+        let radius = cursor.i16()?;
+        let state = cursor.fields()?;
+        cursor.finish()?;
+        Ok(EntityCreateRequest {
+            client_seq,
+            type_symbol,
+            type_version,
+            world,
+            x,
+            y,
+            radius,
+            state,
+        })
+    }
+
+    pub fn parse_update(data: &[u8]) -> Result<EntityUpdateRequest, CodecError> {
+        let mut cursor = Cursor::new(data);
+        let id = EntityId::from_u64(cursor.u64()?);
+        let revision = cursor.u32()?;
+        let x = cursor.i32()?;
+        let y = cursor.i32()?;
+        let radius = cursor.i16()?;
+        let state = cursor.fields()?;
+        cursor.finish()?;
+        Ok(EntityUpdateRequest {
+            id,
+            revision,
+            x,
+            y,
+            radius,
+            state,
+        })
+    }
+
+    pub fn parse_delete(data: &[u8]) -> Result<EntityDeleteRequest, CodecError> {
+        let mut cursor = Cursor::new(data);
+        let id = EntityId::from_u64(cursor.u64()?);
+        cursor.finish()?;
+        Ok(EntityDeleteRequest { id })
+    }
+
+    pub fn serialize_entity(entity: &ModEntity) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_u64(&mut out, entity.id.to_u64());
+        put_u16(&mut out, entity.type_symbol);
+        put_u16(&mut out, entity.type_version);
+        out.push(entity.owner);
+        put_u16(&mut out, entity.world);
+        put_i32(&mut out, entity.x);
+        put_i32(&mut out, entity.y);
+        put_i16(&mut out, entity.radius);
+        put_u32(&mut out, entity.revision);
+        put_fields(&mut out, &entity.state);
+        out
+    }
+
+    pub fn parse_entity(data: &[u8]) -> Result<ModEntity, CodecError> {
+        let mut cursor = Cursor::new(data);
+        let id = EntityId::from_u64(cursor.u64()?);
+        let type_symbol = cursor.u16()?;
+        let type_version = cursor.u16()?;
+        let owner = cursor.u8()?;
+        let world = cursor.u16()?;
+        let x = cursor.i32()?;
+        let y = cursor.i32()?;
+        let radius = cursor.i16()?;
+        let revision = cursor.u32()?;
+        let state = cursor.fields()?;
+        cursor.finish()?;
+        Ok(ModEntity {
+            id,
+            type_symbol,
+            type_version,
+            owner,
+            world,
+            x,
+            y,
+            radius,
+            revision,
+            state,
+        })
+    }
+
+    fn put_fields(out: &mut Vec<u8>, fields: &[GameConfigField]) {
+        put_u16(out, fields.len() as u16);
+        for field in fields {
+            put_string(out, &field.name);
+            out.push(field.value.type_tag());
+            put_u64(out, field.value.as_i64() as u64);
+            put_string(out, field.value.as_text());
+        }
+    }
+
+    fn put_string(out: &mut Vec<u8>, value: &str) {
+        put_u16(out, value.len() as u16);
+        out.extend_from_slice(value.as_bytes());
+    }
+
+    fn put_u16(out: &mut Vec<u8>, value: u16) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(out: &mut Vec<u8>, value: u64) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_i16(out: &mut Vec<u8>, value: i16) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_i32(out: &mut Vec<u8>, value: i32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    struct Cursor<'a> {
+        data: &'a [u8],
+        offset: usize,
+    }
+
+    impl<'a> Cursor<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self { data, offset: 0 }
+        }
+
+        fn finish(&self) -> Result<(), CodecError> {
+            if self.offset == self.data.len() {
+                Ok(())
+            } else {
+                Err(CodecError::TrailingBytes)
+            }
+        }
+
+        fn bytes(&mut self, len: usize) -> Result<&'a [u8], CodecError> {
+            let end = self.offset.checked_add(len).ok_or(CodecError::OutOfRange)?;
+            if end > self.data.len() {
+                return Err(CodecError::Truncated);
+            }
+            let result = &self.data[self.offset..end];
+            self.offset = end;
+            Ok(result)
+        }
+
+        fn u8(&mut self) -> Result<u8, CodecError> {
+            Ok(self.bytes(1)?[0])
+        }
+
+        fn u16(&mut self) -> Result<u16, CodecError> {
+            let bytes = self.bytes(2)?;
+            Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+        }
+
+        fn u32(&mut self) -> Result<u32, CodecError> {
+            let bytes = self.bytes(4)?;
+            Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+
+        fn u64(&mut self) -> Result<u64, CodecError> {
+            let bytes = self.bytes(8)?;
+            Ok(u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]))
+        }
+
+        fn i16(&mut self) -> Result<i16, CodecError> {
+            Ok(self.u16()? as i16)
+        }
+
+        fn i32(&mut self) -> Result<i32, CodecError> {
+            Ok(self.u32()? as i32)
+        }
+
+        fn string(&mut self, max: usize) -> Result<String, CodecError> {
+            let len = self.u16()? as usize;
+            if len > max {
+                return Err(CodecError::OutOfRange);
+            }
+            let bytes = self.bytes(len)?;
+            std::str::from_utf8(bytes)
+                .map(ToOwned::to_owned)
+                .map_err(|_| CodecError::OutOfRange)
+        }
+
+        fn fields(&mut self) -> Result<Vec<GameConfigField>, CodecError> {
+            let count = self.u16()? as usize;
+            if count > MAX_STATE_FIELDS {
+                return Err(CodecError::TooManyFields(count));
+            }
+            let mut fields = Vec::with_capacity(count);
+            for _ in 0..count {
+                let name = self.string(MAX_FIELD_NAME_LEN)?;
+                let tag = self.u8()?;
+                let int_value = self.u64()? as i64;
+                let text = self.string(MAX_FIELD_TEXT_LEN)?;
+                let value = match tag {
+                    1 => FieldValue::Int(int_value),
+                    2 => FieldValue::Bool(int_value != 0),
+                    3 => FieldValue::Text(text),
+                    other => return Err(CodecError::UnknownFieldType(other)),
+                };
+                fields.push(GameConfigField { name, value });
+            }
+            Ok(fields)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +734,32 @@ mod tests {
             store.create(&registry, 0, 1, 1, 1, 0, 0, 1, duplicate),
             Err(EntityStoreError::DuplicateField(_))
         ));
+    }
+
+    #[test]
+    fn codec_roundtrips_type_registry_and_entity_record() {
+        let registry = types();
+        let parsed_registry = codec::parse_types(&codec::serialize_types(&registry)).unwrap();
+        assert!(parsed_registry.same_content(&registry));
+        assert_eq!(parsed_registry.hash(), registry.hash());
+
+        let mut store = EntityStore::default();
+        let id = store
+            .create(&registry, 0, 1, 3, 1, 10, 20, 4, state(7))
+            .unwrap();
+        let entity = store.get(id).unwrap();
+        let parsed_entity = codec::parse_entity(&codec::serialize_entity(entity)).unwrap();
+        assert_eq!(&parsed_entity, entity);
+
+        let ack = codec::EntityTypeAck {
+            status: 1,
+            count: 2,
+            hash: registry.hash(),
+        };
+        assert_eq!(
+            codec::parse_type_ack(&codec::serialize_type_ack(ack)).unwrap(),
+            ack
+        );
     }
 
     #[test]
