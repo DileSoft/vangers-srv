@@ -230,19 +230,20 @@ impl Game {
         }
     }
 
-    pub fn set_config(&mut self, slice: &[u8]) -> Result<(), &'static str> {
+    /// Stores an already parsed legacy config and an optional typed config
+    /// appended by a capability-gated client.
+    pub fn set_config(
+        &mut self,
+        config: Config,
+        typed: Option<GameConfig>,
+    ) -> Result<(), &'static str> {
         if self.is_configured() {
             return Err("already configured");
         }
 
-        self.config = Config::from_slice(slice);
-        match &self.config {
-            Some(config) => {
-                self.game_config = Some(GameConfig::from_legacy(config));
-                Ok(())
-            }
-            None => Err("fail converting slice to config"),
-        }
+        self.game_config = Some(typed.unwrap_or_else(|| GameConfig::from_legacy(&config)));
+        self.config = Some(config);
+        Ok(())
     }
 
     #[allow(dead_code)]

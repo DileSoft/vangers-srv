@@ -721,9 +721,17 @@ async fn send_handshake_response(stream: &mut TcpStream, protocol_version: u8) -
 
 #[cfg(test)]
 pub(crate) fn test_client_with_id(id: ClientID) -> Client {
+    test_client_with_queue(id, 1).0
+}
+
+#[cfg(test)]
+pub(crate) fn test_client_with_queue(
+    id: ClientID,
+    queue_size: usize,
+) -> (Client, mpsc::Receiver<Vec<u8>>) {
     let (tx_server, _rx_server) = mpsc::channel::<MpscData>(1);
-    let (tx_client, _rx_client) = mpsc::channel::<Vec<u8>>(1);
-    Client {
+    let (tx_client, rx_client) = mpsc::channel::<Vec<u8>>(queue_size);
+    let client = Client {
         id,
         connection: Connection::Connected,
         protocol: PROTOCOL_VERSION,
@@ -740,7 +748,8 @@ pub(crate) fn test_client_with_id(id: ClientID) -> Client {
         latest_object_updates: Arc::new(Mutex::new(LatestObjectUpdates::default())),
         latest_object_updates_notify: Arc::new(Notify::new()),
         network_stats: Arc::new(Mutex::new(ClientNetworkStats::default())),
-    }
+    };
+    (client, rx_client)
 }
 
 #[cfg(test)]

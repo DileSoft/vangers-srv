@@ -20,6 +20,8 @@ mod set_game_data;
 mod set_player_data;
 mod set_position;
 mod set_world;
+#[cfg(test)]
+mod snake_acceptance;
 mod top_list_query;
 mod total_players_data_query;
 mod update_object;
