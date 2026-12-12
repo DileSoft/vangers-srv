@@ -385,7 +385,7 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::Config;
+    use crate::game::{Config, Passembloss};
 
     fn passembloss() -> Config {
         let mut config = Config::new(Type::PASSEMBLOSS);
@@ -460,5 +460,22 @@ mod tests {
     fn mode_name_mapping_is_stable() {
         let config = passembloss();
         assert_eq!(mode_name_for(&config), "passembloss");
+    }
+
+    #[test]
+    fn cxx_golden_hash_matches() {
+        let config = Config {
+            initial_rnd: 12345,
+            initial_cash: 500,
+            artefacts_using: 0,
+            in_escave_time: 60,
+            color: 2,
+            game_type: GameMode::Passembloss(Passembloss {
+                checkpoints_number: 9,
+                random_escave: 2,
+            }),
+        };
+        let typed = GameConfig::from_legacy(&config);
+        assert_eq!(typed.rules_hash, 3_897_653_039_371_294_987);
     }
 }
