@@ -5,6 +5,7 @@ use std::ffi::CStr;
 use std::rc::Rc;
 
 use crate::client::ClientID;
+use crate::game_config::GameConfig;
 use crate::mod_manifest::ModManifest;
 use crate::player::{Player, Status as PlayerStatus};
 use crate::protocol::{NetTransportReceive, NetTransportSend};
@@ -29,6 +30,7 @@ pub struct Game {
     pub worlds: Vec<Rc<RefCell<World>>>,
     pub birth_time: Uptime,
     pub config: Option<Config>,
+    pub game_config: Option<GameConfig>,
     pub mod_manifest: ModManifest,
     pub vanjects: HashMap<i32, Vanject>,
     // Bitwise field. Used to marks which players' ids already taken.
@@ -70,6 +72,7 @@ impl Game {
             worlds: vec![],
             birth_time: Uptime::new(),
             config: None, // used_players_ids: 0,
+            game_config: None,
             mod_manifest: ModManifest::default(),
             vanjects: HashMap::new(),
         }
@@ -223,8 +226,11 @@ impl Game {
         }
 
         self.config = Config::from_slice(slice);
-        match self.config {
-            Some(_) => Ok(()),
+        match &self.config {
+            Some(config) => {
+                self.game_config = Some(GameConfig::from_legacy(config));
+                Ok(())
+            }
             None => Err("fail converting slice to config"),
         }
     }

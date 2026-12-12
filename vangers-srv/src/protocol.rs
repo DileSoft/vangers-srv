@@ -50,6 +50,7 @@ pub enum Action {
     DIRECT_SENDING = 0x95,
     ITEM_TRANSFER = 0x96,
     MOD_MANIFEST = 0x97,
+    GAME_CONFIG_QUERY = 0x98,
 
     // response to client
     GAMES_LIST_RESPONSE = 0xC1,
@@ -73,6 +74,7 @@ pub enum Action {
     ITEM_STATE = 0xD8,
     ITEM_REMOVED = 0xD9,
     MOD_MANIFEST_ACK = 0xDA,
+    GAME_CONFIG_RESPONSE = 0xDB,
     Z_TIME_RESPONSE = 0xE3,
 }
 
