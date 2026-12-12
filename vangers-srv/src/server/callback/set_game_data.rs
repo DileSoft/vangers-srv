@@ -5,7 +5,12 @@ use ::tracing::{error, info};
 use crate::Server;
 use crate::client::ClientID;
 use crate::game_config::GameConfig;
-use crate::protocol::{NetTransportReceive, NetTransportSend, Packet};
+use crate::protocol::{NetTransportReceive, Packet};
+
+// Frozen protocol-6 `ServerData` wire size: 2 header ints + the largest mode
+// union member (VAN_WAR, 9 ints). The C++ client always writes this many bytes
+// even for smaller modes, so a capability-gated typed config starts here.
+const SERVER_DATA_WIRE_SIZE: usize = 44;
 
 use super::{OnUpdateError, OnUpdateOk};
 
@@ -68,15 +73,13 @@ impl OnUpdate_SetGameData for Server {
         let legacy = crate::game::Config::from_slice(rest).ok_or(
             SetGameDataError::SliceToGameConfigParse("fail converting slice to config"),
         )?;
-        let consumed = legacy.to_vangers_byte().len();
-        let typed = if rest.len() > consumed {
-            if !supports_game_config {
-                return Err(SetGameDataError::GameConfigUnsupported(client_id).into());
-            }
+        let typed = if supports_game_config && rest.len() > SERVER_DATA_WIRE_SIZE {
             Some(
-                GameConfig::from_bytes(&rest[consumed..])
+                GameConfig::from_bytes(&rest[SERVER_DATA_WIRE_SIZE..])
                     .map_err(|error| SetGameDataError::GameConfigInvalid(error.to_string()))?,
             )
+        } else if !supports_game_config && rest.len() > SERVER_DATA_WIRE_SIZE {
+            return Err(SetGameDataError::GameConfigUnsupported(client_id).into());
         } else {
             None
         };
@@ -140,7 +143,9 @@ mod tests {
             }),
         };
         let mut data = b"Snake\0".to_vec();
-        data.extend(legacy.to_vangers_byte());
+        let mut wire = legacy.to_vangers_byte();
+        wire.resize(SERVER_DATA_WIRE_SIZE, 0);
+        data.extend(wire);
         data.extend(typed.to_bytes());
         data
     }
@@ -157,6 +162,33 @@ mod tests {
         let game = srv.games.get_game_by_id(1).unwrap();
         assert!(game.config.is_some());
         assert_eq!(game.game_config.as_ref(), Some(&typed));
+    }
+
+    #[test]
+    fn accepts_plain_legacy_with_union_padding() {
+        let client_id = 7;
+        let mut srv = server_with_attached_client(client_id, false);
+        let legacy = Config {
+            initial_rnd: 7,
+            initial_cash: 100,
+            artefacts_using: 0,
+            in_escave_time: 60,
+            color: 2,
+            game_type: crate::game::GameMode::Passembloss(crate::game::Passembloss {
+                checkpoints_number: 9,
+                random_escave: -1,
+            }),
+        };
+        let mut data = b"Snake\0".to_vec();
+        let mut wire = legacy.to_vangers_byte();
+        wire.resize(SERVER_DATA_WIRE_SIZE, 0x7f);
+        data.extend(wire);
+        let packet = Packet::new(Action::SET_GAME_DATA, &data);
+
+        srv.set_game_data(&packet, client_id).unwrap();
+        let game = srv.games.get_game_by_id(1).unwrap();
+        assert!(game.config.is_some());
+        assert!(game.game_config.is_some());
     }
 
     #[test]

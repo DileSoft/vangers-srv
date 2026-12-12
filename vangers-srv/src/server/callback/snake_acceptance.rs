@@ -71,7 +71,9 @@ fn game_data_packet() -> Vec<u8> {
         }),
     };
     let mut data = b"Snake\0".to_vec();
-    data.extend(legacy.to_vangers_byte());
+    let mut wire = legacy.to_vangers_byte();
+    wire.resize(44, 0);
+    data.extend(wire);
     data.extend(typed_snake().to_bytes());
     data
 }
