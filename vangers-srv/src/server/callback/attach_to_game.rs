@@ -79,8 +79,9 @@ impl OnUpdate_AttachToGame for Server {
             }
             let same_types = match (&game.entity_types, &client_entity_types) {
                 (Some(current), Some(offered)) => current.same_content(offered),
+                (None, Some(offered)) => offered.is_empty(),
+                (Some(current), None) => current.is_empty(),
                 (None, None) => true,
-                _ => false,
             };
             if !same_types {
                 return Err(AttachToGameError::EntityTypeMismatch(game.id).into());

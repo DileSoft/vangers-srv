@@ -66,8 +66,10 @@ impl OnUpdate_EntityTypes for Server {
         } else {
             self.games
                 .get(&game_id)
-                .and_then(|game| game.entity_types.as_ref())
-                .map(|current| current.same_content(&registry))
+                .map(|game| match game.entity_types.as_ref() {
+                    Some(current) => current.same_content(&registry),
+                    None => registry.is_empty(),
+                })
                 .unwrap_or(false)
         };
 
