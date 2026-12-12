@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use crate::client::ClientID;
 use crate::game_config::GameConfig;
+use crate::mod_entity::{EntityStore, EntityTypeRegistry};
 use crate::mod_manifest::ModManifest;
 use crate::player::{Player, Status as PlayerStatus};
 use crate::protocol::{NetTransportReceive, NetTransportSend};
@@ -32,6 +33,8 @@ pub struct Game {
     pub config: Option<Config>,
     pub game_config: Option<GameConfig>,
     pub mod_manifest: ModManifest,
+    pub entity_types: Option<EntityTypeRegistry>,
+    pub mod_entities: EntityStore,
     pub vanjects: HashMap<i32, Vanject>,
     // Bitwise field. Used to marks which players' ids already taken.
     // Each bit marks its own player.
@@ -53,6 +56,11 @@ impl std::fmt::Debug for Game {
             .field("removed_players", &self.removed_players)
             .field("worlds", &self.worlds)
             .field("config", &self.config)
+            .field(
+                "mod_entity_types",
+                &self.entity_types.as_ref().map(EntityTypeRegistry::len),
+            )
+            .field("mod_entities_count", &self.mod_entities.len())
             .field("vanjects_count", &self.vanjects.len())
             .finish()
     }
@@ -74,6 +82,8 @@ impl Game {
             config: None, // used_players_ids: 0,
             game_config: None,
             mod_manifest: ModManifest::default(),
+            entity_types: None,
+            mod_entities: EntityStore::default(),
             vanjects: HashMap::new(),
         }
     }

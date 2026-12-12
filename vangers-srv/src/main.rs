@@ -6,6 +6,7 @@ use ::tracing_subscriber::EnvFilter;
 mod client;
 mod game;
 mod game_config;
+mod mod_entity;
 mod mod_manifest;
 mod network_text;
 mod player;
