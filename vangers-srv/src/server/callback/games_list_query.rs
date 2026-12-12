@@ -20,12 +20,21 @@ impl OnUpdate_GamesListQuery for Server {
     fn games_list_query(
         &mut self,
         packet: &Packet,
-        _client_id: ClientID,
+        client_id: ClientID,
     ) -> Result<OnUpdateOk, OnUpdateError> {
+        let supports_mods = self
+            .clients
+            .iter()
+            .find(|client| client.id == client_id)
+            .map(|client| client.supports_mods)
+            .unwrap_or(false);
         let mut games_count: u8 = 0;
         let mut data = vec![games_count];
         for game in self.games.values() {
             if !game.is_configured() {
+                continue;
+            }
+            if !supports_mods && !game.mod_manifest.is_empty() {
                 continue;
             }
 
@@ -226,6 +235,35 @@ mod test {
                 );
             }
             t => panic!("unexpected responsed type: {:?}", t),
+        }
+    }
+
+    #[test]
+    fn hides_modded_games_from_clients_without_manifest_support() {
+        let request = get_request_packet();
+        let mut srv = Server::create_CG_P1();
+        srv.games.get_mut(&1).unwrap().mod_manifest = crate::mod_manifest::ModManifest::new(
+            0,
+            vec![crate::mod_manifest::ModEntry::new(
+                "example:snake",
+                "1",
+                1,
+                0,
+            )],
+        );
+        let mut legacy = crate::client::test_client_with_id(1);
+        legacy.supports_mods = false;
+        srv.clients.push(legacy);
+
+        match srv.games_list_query(&request, 1).unwrap() {
+            OnUpdateOk::Response(packet) => assert_eq!(packet.data[0], 0),
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        srv.clients[0].supports_mods = true;
+        match srv.games_list_query(&request, 1).unwrap() {
+            OnUpdateOk::Response(packet) => assert_eq!(packet.data[0], 1),
+            other => panic!("unexpected response: {other:?}"),
         }
     }
 }
