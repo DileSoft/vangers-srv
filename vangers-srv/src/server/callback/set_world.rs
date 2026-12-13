@@ -6,6 +6,7 @@ use ::tracing::info;
 use crate::Server;
 use crate::client::ClientID;
 use crate::game::World;
+use crate::mod_entity::Visibility;
 use crate::mod_entity::codec as entity_codec;
 use crate::player::Status as PlayerStatus;
 use crate::protocol::{Action, Packet};
@@ -227,8 +228,9 @@ impl OnUpdate_SetWorld for Server {
 
 fn entity_snapshot_packets(game: &crate::game::Game, world: u16, viewer_bind: u8) -> Vec<Packet> {
     game.mod_entities
-        .snapshot(world)
+        .all()
         .into_iter()
+        .filter(|entity| entity.visibility() != Visibility::World || entity.world == world)
         .filter(|entity| game.entity_visible_to(entity, viewer_bind))
         .map(entity_codec::serialize_entity)
         .map(|data| Packet::new(Action::ENTITY_SNAPSHOT, &data))
@@ -641,6 +643,18 @@ mod tests {
             .mod_entities
             .create(types, 0, 1, 2, 4, 0, 0, 1, state("team", Some(4)))
             .unwrap();
+        let remote_world = game
+            .mod_entities
+            .create(types, 0, 1, 1, 5, 0, 0, 1, state("world", None))
+            .unwrap();
+        let global = game
+            .mod_entities
+            .create(types, 0, 1, 1, 5, 0, 0, 1, state("global", None))
+            .unwrap();
+        let owner_remote = game
+            .mod_entities
+            .create(types, 0, 1, 1, 5, 0, 0, 1, state("owner", None))
+            .unwrap();
 
         let visible = |bind: u8| {
             entity_snapshot_packets(&game, 4, bind)
@@ -648,8 +662,9 @@ mod tests {
                 .map(|packet| entity_codec::parse_entity(&packet.data).unwrap().id)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(visible(1), vec![world, owner1, team3]);
-        assert_eq!(visible(2), vec![world, owner2, team4]);
-        assert_eq!(visible(3), vec![world, team3]);
+        assert_eq!(visible(1), vec![world, owner1, team3, global, owner_remote]);
+        assert_eq!(visible(2), vec![world, owner2, team4, global]);
+        assert_eq!(visible(3), vec![world, team3, global]);
+        assert!(!visible(1).contains(&remote_world));
     }
 }

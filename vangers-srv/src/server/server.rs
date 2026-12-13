@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::client::{Client, ClientID, Connection, MpscData};
 use crate::game::Game;
 use crate::mod_entity::ModEntity;
+use crate::mod_entity::Visibility;
 use crate::server::callback::*;
 use crate::utils::Uptime;
 use crate::{ServerConfig, protocol::*};
@@ -302,7 +303,16 @@ impl Server {
             }
         };
 
-        let client_ids = client_ids_in_world(game, world_id, Some(client_id), include_sender)
+        let client_ids = if entity.visibility() == Visibility::World {
+            client_ids_in_world(game, world_id, Some(client_id), include_sender)
+        } else {
+            game.players
+                .iter()
+                .filter(|player| include_sender || player.client_id != client_id)
+                .map(|player| player.client_id)
+                .collect()
+        };
+        let client_ids = client_ids
             .into_iter()
             .filter(|id| {
                 game.get_player(*id)

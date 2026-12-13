@@ -306,12 +306,14 @@ pub struct ModEntity {
 }
 
 /// Replication visibility declared in entity state. `World` is the default and
-/// keeps the historical relay behaviour.
+/// keeps the historical relay behaviour. `Owner`, `Team` and `Global` are
+/// cross-world so shared timers and per-player progress survive world changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visibility {
     World,
     Owner,
     Team,
+    Global,
 }
 
 impl ModEntity {
@@ -324,6 +326,7 @@ impl ModEntity {
                 return match text.as_str() {
                     "owner" => Visibility::Owner,
                     "team" => Visibility::Team,
+                    "global" => Visibility::Global,
                     _ => Visibility::World,
                 };
             }
@@ -635,6 +638,12 @@ impl EntityStore {
         result
     }
 
+    pub fn all(&self) -> Vec<&ModEntity> {
+        let mut result = self.entities.values().collect::<Vec<_>>();
+        result.sort_by_key(|entity| entity.id);
+        result
+    }
+
     pub fn indices(&self) -> BTreeSet<u32> {
         self.entities.keys().map(|id| id.index).collect()
     }
@@ -778,7 +787,9 @@ fn validate_visibility(state: &[GameConfigField]) -> Result<(), EntityStoreError
     for field in state {
         match field.name.as_str() {
             "visibility" => match &field.value {
-                FieldValue::Text(text) if text == "world" || text == "owner" || text == "team" => {}
+                FieldValue::Text(text)
+                    if text == "world" || text == "owner" || text == "team" || text == "global" => {
+                }
                 FieldValue::Text(text) => {
                     return Err(EntityStoreError::InvalidVisibility(text.clone()));
                 }

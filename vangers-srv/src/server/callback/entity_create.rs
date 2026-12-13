@@ -3,6 +3,7 @@ use ::tracing::info;
 use crate::Server;
 use crate::client::ClientID;
 use crate::game::EntityOperation;
+use crate::game_config::Authority;
 use crate::mod_entity::EntityStoreError;
 use crate::mod_entity::codec;
 use crate::protocol::{Action, Packet};
@@ -62,14 +63,20 @@ impl OnUpdate_EntityCreate for Server {
             .as_ref()
             .map(|world| world.borrow().id)
             .ok_or(EntityCreateError::NoWorld(client_id))?;
-        if request.world != u16::from(world) {
-            return Err(EntityCreateError::WrongWorld {
-                requested: request.world,
-                actual: world,
-            }
-            .into());
-        }
         let role = game.authority.role_from_state(&request.state).to_owned();
+        if request.world != u16::from(world) {
+            // Host-authority content may create entities in another stage
+            // world. Self/shared roles stay limited to the player's world.
+            let host_cross_world = game.host_client_id == Some(client_id)
+                && game.authority.rule(&role).create == Authority::Host;
+            if !host_cross_world {
+                return Err(EntityCreateError::WrongWorld {
+                    requested: request.world,
+                    actual: world,
+                }
+                .into());
+            }
+        }
         if !game.authorize_entity(client_id, bind, EntityOperation::Create, &role, 0) {
             return Err(EntityCreateError::NotAuthoritative(client_id, role).into());
         }
@@ -101,7 +108,7 @@ impl OnUpdate_EntityCreate for Server {
             owner = entity.owner,
             "entity created"
         );
-        self.notify_world_entity(client_id, world, &entity, &packet, true);
+        self.notify_world_entity(client_id, entity.world as u8, &entity, &packet, true);
         Ok(OnUpdateOk::Complete)
     }
 }
@@ -268,6 +275,60 @@ mod tests {
             text_field("authority.checkpoint.update", "host"),
             text_field("authority.checkpoint.delete", "host"),
         ]
+    }
+
+    #[test]
+    fn host_can_create_stage_entities_in_another_world() {
+        let mut srv = setup();
+        install_authority(&mut srv, 7, checkpoint_authority());
+        let create = codec::EntityCreateRequest {
+            client_seq: 1,
+            type_symbol: 0,
+            type_version: 1,
+            world: 4,
+            x: 10,
+            y: 20,
+            radius: 4,
+            state: role_state("checkpoint"),
+        };
+        srv.entity_create(
+            &Packet::new(Action::ENTITY_CREATE, &codec::serialize_create(&create)),
+            7,
+        )
+        .unwrap();
+        let game = srv.games.get(&1).unwrap();
+        assert_eq!(game.mod_entities.all().len(), 1);
+        assert_eq!(game.mod_entities.all()[0].world, 4);
+    }
+
+    #[test]
+    fn non_host_cannot_create_in_another_world() {
+        let mut srv = setup();
+        attach_player(&mut srv, 8);
+        install_authority(&mut srv, 7, checkpoint_authority());
+        let create = codec::EntityCreateRequest {
+            client_seq: 1,
+            type_symbol: 0,
+            type_version: 1,
+            world: 4,
+            x: 10,
+            y: 20,
+            radius: 4,
+            state: role_state("checkpoint"),
+        };
+        let error = srv
+            .entity_create(
+                &Packet::new(Action::ENTITY_CREATE, &codec::serialize_create(&create)),
+                8,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            OnUpdateError::EntityCreateError(EntityCreateError::WrongWorld {
+                requested: 4,
+                actual: 3
+            })
+        ));
     }
 
     #[test]

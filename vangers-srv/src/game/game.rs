@@ -308,6 +308,7 @@ impl Game {
                 let team = entity.team().unwrap_or_else(|| self.team_of(entity.owner));
                 self.team_of(viewer_bind) == team
             }
+            Visibility::Global => true,
         }
     }
 

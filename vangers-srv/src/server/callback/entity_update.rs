@@ -2,6 +2,7 @@ use crate::Server;
 use crate::client::ClientID;
 use crate::game::EntityOperation;
 use crate::mod_entity::EntityStoreError;
+use crate::mod_entity::Visibility;
 use crate::mod_entity::codec;
 use crate::protocol::{Action, Packet};
 
@@ -70,7 +71,7 @@ impl OnUpdate_EntityUpdate for Server {
         let stored_role = game.authority.role_from_state(&stored.state).to_owned();
         let new_role = game.authority.role_from_state(&request.state).to_owned();
         let owner = stored.owner;
-        if stored.world != u16::from(world) {
+        if stored.world != u16::from(world) && stored.visibility() == Visibility::World {
             return Err(EntityUpdateError::WrongWorld(request.id, stored.world, world).into());
         }
         // Check both the stored and the incoming role: a client must not be
@@ -96,7 +97,7 @@ impl OnUpdate_EntityUpdate for Server {
             .expect("entity was just updated")
             .clone();
         let packet = Packet::new(Action::ENTITY_UPDATED, &codec::serialize_entity(&entity));
-        self.notify_world_entity(client_id, world, &entity, &packet, true);
+        self.notify_world_entity(client_id, entity.world as u8, &entity, &packet, true);
         Ok(OnUpdateOk::Complete)
     }
 }

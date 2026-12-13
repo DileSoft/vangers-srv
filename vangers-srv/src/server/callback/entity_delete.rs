@@ -45,7 +45,7 @@ impl OnUpdate_EntityDelete for Server {
             .get_player(client_id)
             .ok_or(EntityDeleteError::NotInGame(client_id))?;
         let bind = player.bind.map(|bind| bind.id()).unwrap_or(0);
-        let world = player
+        let _world = player
             .world
             .as_ref()
             .map(|world| world.borrow().id)
@@ -66,7 +66,7 @@ impl OnUpdate_EntityDelete for Server {
         let mut data = Vec::with_capacity(8);
         data.extend_from_slice(&request.id.to_u64().to_le_bytes());
         let packet = Packet::new(Action::ENTITY_REMOVED, &data);
-        self.notify_world_entity(client_id, world, &stored, &packet, true);
+        self.notify_world_entity(client_id, stored.world as u8, &stored, &packet, true);
         Ok(OnUpdateOk::Complete)
     }
 }
