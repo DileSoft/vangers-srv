@@ -11,6 +11,21 @@ However, the server is playable and you can play with your friends using any Van
 * [Vangers](https://github.com/KranX/Vangers/) - original Vangers game & server
 * [vange-rs](https://github.com/kvark/vange-rs) - Vangers game clone written in Rust
 
+## Documentation
+
+Detailed implementation documentation lives in [`docs/`](docs/README.md):
+
+* [Architecture](docs/architecture.md) - process model, event loop, games,
+  players, worlds, routing and backpressure
+* [Protocol](docs/protocol.md) - framing, handshake, action catalog and payload
+  layouts
+* [Mod entities](docs/mod-entities.md) - manifest, entity type registry, typed
+  game config, authority, visibility and host migration
+* [Operations](docs/operations.md) - build, run, environment, Docker, logging
+  and troubleshooting
+* [Testing](docs/testing.md) - automated suite, two-client acceptance and manual
+  checks
+
 ### Negotiated UTF-8 player text
 
 Protocol 6 remains the default as before. Before attach/restore, a client may
