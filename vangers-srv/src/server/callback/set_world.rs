@@ -560,6 +560,7 @@ mod tests {
                 version: 1,
                 flags: 0,
                 content_hash: 0,
+                state_schema: Vec::new(),
             }])
             .unwrap(),
         );

@@ -47,6 +47,11 @@ impl OnUpdate_EntityUpdate for Server {
         let game = self
             .get_mut_game_by_clientid(client_id)
             .ok_or(EntityUpdateError::NotInGame(client_id))?;
+        let types = game
+            .entity_types
+            .as_ref()
+            .ok_or(EntityUpdateError::NoTypes(client_id))?
+            .clone();
         let player = game
             .get_player(client_id)
             .ok_or(EntityUpdateError::NotInGame(client_id))?;
@@ -69,6 +74,7 @@ impl OnUpdate_EntityUpdate for Server {
         }
 
         game.mod_entities.update(
+            &types,
             request.id,
             request.revision,
             request.x,

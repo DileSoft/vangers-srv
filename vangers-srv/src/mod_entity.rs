@@ -12,7 +12,10 @@ use crate::game_config::{FieldValue, GameConfigField};
 pub const MAX_ENTITY_TYPES: usize = 256;
 pub const MAX_ENTITIES: usize = 4096;
 pub const MAX_STATE_FIELDS: usize = 64;
+pub const MAX_SCHEMA_FIELDS: usize = 64;
 pub const MAX_TYPE_NAME_LEN: usize = 96;
+pub const MAX_FIELD_NAME_LEN: usize = 96;
+pub const MAX_FIELD_TEXT_LEN: usize = 256;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -56,6 +59,57 @@ impl EntityId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntityFieldType {
+    Int,
+    Bool,
+    Text,
+}
+
+impl EntityFieldType {
+    fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Int),
+            2 => Some(Self::Bool),
+            3 => Some(Self::Text),
+            _ => None,
+        }
+    }
+
+    fn tag(self) -> u8 {
+        match self {
+            Self::Int => 1,
+            Self::Bool => 2,
+            Self::Text => 3,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Int => "int",
+            Self::Bool => "bool",
+            Self::Text => "text",
+        }
+    }
+}
+
+/// Declarative field of a type state schema. The relay validates entity state
+/// against it without interpreting the value as gameplay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityFieldSchema {
+    pub name: String,
+    pub field_type: EntityFieldType,
+    /// Inclusive range for `Int` fields.
+    pub min_value: i64,
+    pub max_value: i64,
+    /// Maximum UTF-8 byte length for `Text` fields.
+    pub max_text: u16,
+    pub required: bool,
+    /// Opaque values keep their wire type but are not range/length checked by
+    /// the relay; only the owning client interprets them.
+    pub opaque: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntityType {
     pub name: String,
@@ -64,6 +118,9 @@ pub struct EntityType {
     /// Hash of the actual type definition (model, behaviour, sensors, ...).
     /// Peers must agree on it as well as on the name/version.
     pub content_hash: u64,
+    /// Declarative state schema. Empty keeps the legacy untyped state limits;
+    /// a non-empty schema makes relay validation strict.
+    pub state_schema: Vec<EntityFieldSchema>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +135,8 @@ pub enum EntityTypeError {
     TooManyTypes,
     #[error("entity type name is empty or too long")]
     InvalidName,
+    #[error("entity type `{0}` has an invalid state schema: {1}")]
+    InvalidSchema(String, String),
     #[error("duplicate entity type `{0}`")]
     Duplicate(String),
 }
@@ -95,6 +154,42 @@ impl EntityTypeRegistry {
                 || entity_type.name.as_bytes().contains(&0)
             {
                 return Err(EntityTypeError::InvalidName);
+            }
+            if entity_type.state_schema.len() > MAX_SCHEMA_FIELDS {
+                return Err(EntityTypeError::InvalidSchema(
+                    entity_type.name.clone(),
+                    "too many fields".to_owned(),
+                ));
+            }
+            let mut names = BTreeSet::new();
+            for field in &entity_type.state_schema {
+                if field.name.is_empty()
+                    || field.name.len() > MAX_FIELD_NAME_LEN
+                    || field.name.as_bytes().contains(&0)
+                {
+                    return Err(EntityTypeError::InvalidSchema(
+                        entity_type.name.clone(),
+                        "field name is empty or too long".to_owned(),
+                    ));
+                }
+                if !names.insert(field.name.as_str()) {
+                    return Err(EntityTypeError::InvalidSchema(
+                        entity_type.name.clone(),
+                        format!("duplicate field `{}`", field.name),
+                    ));
+                }
+                if field.max_text == 0 || usize::from(field.max_text) > MAX_FIELD_TEXT_LEN {
+                    return Err(EntityTypeError::InvalidSchema(
+                        entity_type.name.clone(),
+                        format!("field `{}` has an invalid text limit", field.name),
+                    ));
+                }
+                if field.min_value > field.max_value {
+                    return Err(EntityTypeError::InvalidSchema(
+                        entity_type.name.clone(),
+                        format!("field `{}` has an inverted range", field.name),
+                    ));
+                }
             }
         }
         types.sort_by(|a, b| a.name.cmp(&b.name));
@@ -122,6 +217,16 @@ impl EntityTypeRegistry {
             hash_u16(&mut hash, entity_type.version);
             hash_u8(&mut hash, entity_type.flags);
             hash_bytes(&mut hash, &entity_type.content_hash.to_le_bytes());
+            hash_u16(&mut hash, entity_type.state_schema.len() as u16);
+            for field in &entity_type.state_schema {
+                hash_string(&mut hash, &field.name);
+                hash_u8(&mut hash, field.field_type.tag());
+                hash_bytes(&mut hash, &field.min_value.to_le_bytes());
+                hash_bytes(&mut hash, &field.max_value.to_le_bytes());
+                hash_u16(&mut hash, field.max_text);
+                let flags = u8::from(field.required) | (u8::from(field.opaque) << 1);
+                hash_u8(&mut hash, flags);
+            }
         }
         hash
     }
@@ -173,6 +278,19 @@ pub enum EntityStoreError {
     TooManyFields(usize),
     #[error("entity state contains a duplicate field `{0}`")]
     DuplicateField(String),
+    #[error("entity state field `{0}` is not declared by the type schema")]
+    UnknownField(String),
+    #[error("entity state field `{field}` must be {expected}")]
+    FieldTypeMismatch {
+        field: String,
+        expected: &'static str,
+    },
+    #[error("entity state field `{0}` is out of range")]
+    FieldOutOfRange(String),
+    #[error("entity state field `{0}` text is too long")]
+    FieldTextTooLong(String),
+    #[error("required entity state field `{0}` is missing")]
+    MissingRequiredField(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -213,7 +331,7 @@ impl EntityStore {
                 actual: type_version,
             });
         }
-        validate_state(&state)?;
+        validate_state(types, type_symbol, &state)?;
 
         let index = self.free_indices.pop().unwrap_or_else(|| {
             let index = self.next_index;
@@ -293,6 +411,7 @@ impl EntityStore {
 
     pub fn update(
         &mut self,
+        types: &EntityTypeRegistry,
         id: EntityId,
         revision: u32,
         x: i32,
@@ -300,14 +419,18 @@ impl EntityStore {
         radius: i16,
         state: Vec<GameConfigField>,
     ) -> Result<u32, EntityStoreError> {
-        validate_state(&state)?;
+        let stored = self
+            .entities
+            .get(&id)
+            .ok_or(EntityStoreError::UnknownEntity(id))?;
+        if revision != stored.revision {
+            return Err(EntityStoreError::UnknownEntity(id));
+        }
+        validate_state(types, stored.type_symbol, &state)?;
         let entity = self
             .entities
             .get_mut(&id)
-            .ok_or(EntityStoreError::UnknownEntity(id))?;
-        if revision != entity.revision {
-            return Err(EntityStoreError::UnknownEntity(id));
-        }
+            .expect("entity was checked above");
         entity.x = x;
         entity.y = y;
         entity.radius = radius;
@@ -361,17 +484,66 @@ impl EntityStore {
     }
 }
 
-fn validate_state(state: &[GameConfigField]) -> Result<(), EntityStoreError> {
+fn validate_state(
+    types: &EntityTypeRegistry,
+    type_symbol: u16,
+    state: &[GameConfigField],
+) -> Result<(), EntityStoreError> {
     if state.len() > MAX_STATE_FIELDS {
         return Err(EntityStoreError::TooManyFields(state.len()));
     }
     let mut names = BTreeSet::new();
     for field in state {
-        if field.name.is_empty() || field.name.len() > 96 || field.name.as_bytes().contains(&0) {
+        if field.name.is_empty()
+            || field.name.len() > MAX_FIELD_NAME_LEN
+            || field.name.as_bytes().contains(&0)
+        {
             return Err(EntityStoreError::DuplicateField(field.name.clone()));
         }
         if !names.insert(field.name.as_str()) {
             return Err(EntityStoreError::DuplicateField(field.name.clone()));
+        }
+    }
+    let entity_type = types
+        .get(type_symbol)
+        .ok_or(EntityStoreError::UnknownType(type_symbol))?;
+    if entity_type.state_schema.is_empty() {
+        return Ok(());
+    }
+    for field in state {
+        let schema = entity_type
+            .state_schema
+            .iter()
+            .find(|schema| schema.name == field.name)
+            .ok_or_else(|| EntityStoreError::UnknownField(field.name.clone()))?;
+        let matches_type = matches!(
+            (&field.value, schema.field_type),
+            (FieldValue::Int(_), EntityFieldType::Int)
+                | (FieldValue::Bool(_), EntityFieldType::Bool)
+                | (FieldValue::Text(_), EntityFieldType::Text)
+        );
+        if !matches_type {
+            return Err(EntityStoreError::FieldTypeMismatch {
+                field: field.name.clone(),
+                expected: schema.field_type.name(),
+            });
+        }
+        if schema.opaque {
+            continue;
+        }
+        match &field.value {
+            FieldValue::Int(value) if *value < schema.min_value || *value > schema.max_value => {
+                return Err(EntityStoreError::FieldOutOfRange(field.name.clone()));
+            }
+            FieldValue::Text(value) if value.len() > usize::from(schema.max_text) => {
+                return Err(EntityStoreError::FieldTextTooLong(field.name.clone()));
+            }
+            _ => {}
+        }
+    }
+    for schema in &entity_type.state_schema {
+        if schema.required && !names.contains(schema.name.as_str()) {
+            return Err(EntityStoreError::MissingRequiredField(schema.name.clone()));
         }
     }
     Ok(())
@@ -380,9 +552,7 @@ fn validate_state(state: &[GameConfigField]) -> Result<(), EntityStoreError> {
 pub mod codec {
     use super::*;
 
-    pub const CAPABILITY: &[u8] = b"VANGERS-ENTITIES/2";
-    pub const MAX_FIELD_NAME_LEN: usize = 96;
-    pub const MAX_FIELD_TEXT_LEN: usize = 256;
+    pub const CAPABILITY: &[u8] = b"VANGERS-ENTITIES/3";
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct EntityCreateRequest {
@@ -442,6 +612,7 @@ pub mod codec {
             put_u16(&mut out, entity_type.version);
             out.push(entity_type.flags);
             put_u64(&mut out, entity_type.content_hash);
+            put_schema(&mut out, &entity_type.state_schema);
         }
         out
     }
@@ -458,11 +629,13 @@ pub mod codec {
             let version = cursor.u16()?;
             let flags = cursor.u8()?;
             let content_hash = cursor.u64()?;
+            let state_schema = cursor.schema()?;
             types.push(EntityType {
                 name,
                 version,
                 flags,
                 content_hash,
+                state_schema,
             });
         }
         cursor.finish()?;
@@ -620,6 +793,19 @@ pub mod codec {
         }
     }
 
+    fn put_schema(out: &mut Vec<u8>, schema: &[EntityFieldSchema]) {
+        put_u16(out, schema.len() as u16);
+        for field in schema {
+            put_string(out, &field.name);
+            out.push(field.field_type.tag());
+            out.extend_from_slice(&field.min_value.to_le_bytes());
+            out.extend_from_slice(&field.max_value.to_le_bytes());
+            put_u16(out, field.max_text);
+            let flags = u8::from(field.required) | (u8::from(field.opaque) << 1);
+            out.push(flags);
+        }
+    }
+
     fn put_string(out: &mut Vec<u8>, value: &str) {
         put_u16(out, value.len() as u16);
         out.extend_from_slice(value.as_bytes());
@@ -734,6 +920,34 @@ pub mod codec {
             }
             Ok(fields)
         }
+
+        fn schema(&mut self) -> Result<Vec<EntityFieldSchema>, CodecError> {
+            let count = self.u16()? as usize;
+            if count > MAX_SCHEMA_FIELDS {
+                return Err(CodecError::TooManyFields(count));
+            }
+            let mut schema = Vec::with_capacity(count);
+            for _ in 0..count {
+                let name = self.string(MAX_FIELD_NAME_LEN)?;
+                let tag = self.u8()?;
+                let field_type =
+                    EntityFieldType::from_tag(tag).ok_or(CodecError::UnknownFieldType(tag))?;
+                let min_value = self.u64()? as i64;
+                let max_value = self.u64()? as i64;
+                let max_text = self.u16()?;
+                let flags = self.u8()?;
+                schema.push(EntityFieldSchema {
+                    name,
+                    field_type,
+                    min_value,
+                    max_value,
+                    max_text,
+                    required: flags & 0x01 != 0,
+                    opaque: flags & 0x02 != 0,
+                });
+            }
+            Ok(schema)
+        }
     }
 }
 
@@ -749,12 +963,42 @@ mod tests {
                 version: 1,
                 flags: 0,
                 content_hash: 0x1111,
+                state_schema: vec![
+                    EntityFieldSchema {
+                        name: "index".to_owned(),
+                        field_type: EntityFieldType::Int,
+                        min_value: 0,
+                        max_value: 100,
+                        max_text: 256,
+                        required: true,
+                        opaque: false,
+                    },
+                    EntityFieldSchema {
+                        name: "label".to_owned(),
+                        field_type: EntityFieldType::Text,
+                        min_value: 0,
+                        max_value: 0,
+                        max_text: 8,
+                        required: false,
+                        opaque: false,
+                    },
+                    EntityFieldSchema {
+                        name: "active".to_owned(),
+                        field_type: EntityFieldType::Bool,
+                        min_value: 0,
+                        max_value: 1,
+                        max_text: 256,
+                        required: false,
+                        opaque: false,
+                    },
+                ],
             },
             EntityType {
                 name: "example:beacon".to_owned(),
                 version: 1,
                 flags: 0,
                 content_hash: 0x2222,
+                state_schema: Vec::new(),
             },
         ])
         .unwrap()
@@ -784,7 +1028,7 @@ mod tests {
         assert_eq!(id.generation, 1);
         assert_eq!(store.snapshot(1).len(), 1);
 
-        let revision = store.update(id, 1, 11, 21, 4, state(8)).unwrap();
+        let revision = store.update(&registry, id, 1, 11, 21, 4, state(8)).unwrap();
         assert_eq!(revision, 2);
         assert_eq!(store.get(id).unwrap().x, 11);
 
@@ -830,6 +1074,116 @@ mod tests {
     }
 
     #[test]
+    fn state_schema_changes_registry_content_and_hash() {
+        let registry = types();
+        let mut changed = registry.clone();
+        changed.types[1].state_schema[0].max_value = 101;
+        assert!(!changed.same_content(&registry));
+        assert_ne!(changed.hash(), registry.hash());
+    }
+
+    #[test]
+    fn schema_validation_rejects_bad_state_without_mutating_the_store() {
+        let registry = types();
+        let mut store = EntityStore::default();
+
+        let missing = Vec::new();
+        assert_eq!(
+            store.create(&registry, 1, 1, 1, 1, 0, 0, 1, missing),
+            Err(EntityStoreError::MissingRequiredField("index".to_owned()))
+        );
+
+        let wrong_type = vec![GameConfigField {
+            name: "index".to_owned(),
+            value: FieldValue::Text("one".to_owned()),
+        }];
+        assert!(matches!(
+            store.create(&registry, 1, 1, 1, 1, 0, 0, 1, wrong_type),
+            Err(EntityStoreError::FieldTypeMismatch { .. })
+        ));
+
+        assert!(matches!(
+            store.create(&registry, 1, 1, 1, 1, 0, 0, 1, state(101)),
+            Err(EntityStoreError::FieldOutOfRange(_))
+        ));
+
+        let mut long_text = state(1);
+        long_text.push(GameConfigField {
+            name: "label".to_owned(),
+            value: FieldValue::Text("123456789".to_owned()),
+        });
+        assert!(matches!(
+            store.create(&registry, 1, 1, 1, 1, 0, 0, 1, long_text),
+            Err(EntityStoreError::FieldTextTooLong(_))
+        ));
+
+        let mut unknown = state(1);
+        unknown.push(GameConfigField {
+            name: "other".to_owned(),
+            value: FieldValue::Int(1),
+        });
+        assert!(matches!(
+            store.create(&registry, 1, 1, 1, 1, 0, 0, 1, unknown),
+            Err(EntityStoreError::UnknownField(_))
+        ));
+
+        let mut valid = state(1);
+        valid.push(GameConfigField {
+            name: "label".to_owned(),
+            value: FieldValue::Text("ok".to_owned()),
+        });
+        valid.push(GameConfigField {
+            name: "active".to_owned(),
+            value: FieldValue::Bool(true),
+        });
+        let id = store
+            .create(&registry, 1, 1, 1, 1, 10, 20, 1, valid)
+            .unwrap();
+        assert!(matches!(
+            store.update(&registry, id, 1, 10, 20, 1, state(101)),
+            Err(EntityStoreError::FieldOutOfRange(_))
+        ));
+        assert_eq!(store.get(id).unwrap().state[0].value, FieldValue::Int(1));
+        assert_eq!(store.get(id).unwrap().revision, 1);
+    }
+
+    #[test]
+    fn seal_rejects_invalid_state_schemas() {
+        let entity = |schema| EntityType {
+            name: "example:bad".to_owned(),
+            version: 1,
+            flags: 0,
+            content_hash: 0,
+            state_schema: schema,
+        };
+        let field = |name: &str, min_value, max_value, max_text| EntityFieldSchema {
+            name: name.to_owned(),
+            field_type: EntityFieldType::Int,
+            min_value,
+            max_value,
+            max_text,
+            required: false,
+            opaque: false,
+        };
+
+        assert!(matches!(
+            EntityTypeRegistry::seal(vec![entity(vec![
+                field("same", 0, 1, 256),
+                field("same", 0, 1, 256),
+            ])]),
+            Err(EntityTypeError::InvalidSchema(_, _))
+        ));
+        assert!(matches!(
+            EntityTypeRegistry::seal(vec![entity(vec![field("inverted", 2, 1, 256)])]),
+            Err(EntityTypeError::InvalidSchema(_, _))
+        ));
+        assert!(matches!(
+            EntityTypeRegistry::seal(vec![entity(vec![field("empty_text", 0, 1, 0)])]),
+            Err(EntityTypeError::InvalidSchema(_, _))
+        ));
+    }
+
+    #[test]
     fn rejects_unknown_type_version_and_duplicate_fields() {
         let registry = types();
         let mut store = EntityStore::default();
@@ -858,6 +1212,66 @@ mod tests {
             store.create(&registry, 0, 1, 1, 1, 0, 0, 1, duplicate),
             Err(EntityStoreError::DuplicateField(_))
         ));
+    }
+
+    #[test]
+    fn cross_language_fixture_hash_is_stable() {
+        let registry = EntityTypeRegistry::seal(vec![
+            EntityType {
+                name: "example:beacon".to_owned(),
+                version: 1,
+                flags: 1,
+                content_hash: 0x1111_2222_3333_4444,
+                state_schema: Vec::new(),
+            },
+            EntityType {
+                name: "example:snake_checkpoint".to_owned(),
+                version: 2,
+                flags: 0,
+                content_hash: 0x0123_4567_89ab_cdef,
+                state_schema: vec![
+                    EntityFieldSchema {
+                        name: "mode".to_owned(),
+                        field_type: EntityFieldType::Text,
+                        min_value: 0,
+                        max_value: 0,
+                        max_text: 96,
+                        required: true,
+                        opaque: true,
+                    },
+                    EntityFieldSchema {
+                        name: "checkpoint_index".to_owned(),
+                        field_type: EntityFieldType::Int,
+                        min_value: 0,
+                        max_value: 63,
+                        max_text: 256,
+                        required: false,
+                        opaque: false,
+                    },
+                ],
+            },
+        ])
+        .unwrap();
+        // Must match `network_entity_test.cpp`; the same fixture guards the
+        // aggregate handshake hash and wire bytes across the C++ and Rust
+        // implementations.
+        assert_eq!(registry.hash(), 0x8098_8d32_ff49_10f9);
+        assert_eq!(
+            codec::serialize_types(&registry),
+            from_hex(
+                "02000e006578616d706c653a626561636f6e0100014444333322221111000018006578616d706c653a736e616b655f636865636b706f696e74020000efcdab8967452301020004006d6f646503000000000000000000000000000000006000031000636865636b706f696e745f696e6465780100000000000000003f00000000000000000100"
+            )
+        );
+    }
+
+    fn from_hex(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16)
+                    .expect("valid hex")
+            })
+            .collect()
     }
 
     #[test]

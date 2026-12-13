@@ -99,7 +99,7 @@ mod tests {
         );
         assert_eq!(
             requested_capabilities(
-                b"VANGERS-UTF8/1,VANGERS-MODS/1,VANGERS-GAMECONFIG/1,VANGERS-ENTITIES/2"
+                b"VANGERS-UTF8/1,VANGERS-MODS/1,VANGERS-GAMECONFIG/1,VANGERS-ENTITIES/3"
             ),
             (true, true, true, true)
         );

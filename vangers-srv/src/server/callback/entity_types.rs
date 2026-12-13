@@ -108,6 +108,7 @@ mod tests {
             version: 1,
             flags: 0,
             content_hash: 0,
+            state_schema: Vec::new(),
         }])
         .unwrap()
     }
@@ -145,6 +146,48 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_changed_state_schema_for_the_same_type() {
+        let mut srv = Server::new(Default::default());
+        let client_id = 7;
+        srv.clients
+            .push(crate::client::test_client_with_id(client_id));
+        let mut game = Game::new(1);
+        game.entity_types = Some(registry());
+        srv.games.insert(1, game);
+
+        let changed = EntityTypeRegistry::seal(vec![EntityType {
+            name: "example:beacon".to_owned(),
+            version: 1,
+            flags: 0,
+            content_hash: 0,
+            state_schema: vec![crate::mod_entity::EntityFieldSchema {
+                name: "state".to_owned(),
+                field_type: crate::mod_entity::EntityFieldType::Int,
+                min_value: 0,
+                max_value: 2,
+                max_text: 256,
+                required: false,
+                opaque: false,
+            }],
+        }])
+        .unwrap();
+        assert_ne!(changed.hash(), registry().hash());
+
+        let mut data = 1u32.to_le_bytes().to_vec();
+        data.extend_from_slice(&codec::serialize_types(&changed));
+        let response = srv
+            .entity_types(&Packet::new(Action::ENTITY_TYPES, &data), client_id)
+            .unwrap();
+
+        match response {
+            OnUpdateOk::Response(packet) => {
+                assert_eq!(codec::parse_type_ack(&packet.data).unwrap().status, 2);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[test]
     fn rejects_a_different_registry_for_an_existing_game() {
         let mut srv = Server::new(Default::default());
         let client_id = 7;
@@ -157,6 +200,7 @@ mod tests {
                 version: 1,
                 flags: 0,
                 content_hash: 0,
+                state_schema: Vec::new(),
             }])
             .unwrap(),
         );

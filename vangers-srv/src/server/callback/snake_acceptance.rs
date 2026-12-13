@@ -9,7 +9,9 @@ use std::rc::Rc;
 use crate::client::test_client_with_queue;
 use crate::game::{Config, Game, GameMode, Passembloss, Type, World};
 use crate::game_config::{FieldValue, GameConfig, GameConfigField};
-use crate::mod_entity::{EntityType, EntityTypeRegistry, codec};
+use crate::mod_entity::{
+    EntityFieldSchema, EntityFieldType, EntityType, EntityTypeRegistry, codec,
+};
 use crate::mod_manifest::{ModEntry, ModManifest};
 use crate::player::Player;
 use crate::protocol::{Action, NetTransportSend, Packet};
@@ -35,11 +37,53 @@ fn manifest() -> ModManifest {
 }
 
 fn entity_types() -> EntityTypeRegistry {
+    fn int_schema(name: &str, min_value: i64, max_value: i64) -> EntityFieldSchema {
+        EntityFieldSchema {
+            name: name.to_owned(),
+            field_type: EntityFieldType::Int,
+            min_value,
+            max_value,
+            max_text: 256,
+            required: false,
+            opaque: false,
+        }
+    }
+
+    fn text_schema(
+        name: &str,
+        max_text: u16,
+        required: bool,
+        opaque: bool,
+    ) -> EntityFieldSchema {
+        EntityFieldSchema {
+            name: name.to_owned(),
+            field_type: EntityFieldType::Text,
+            min_value: 0,
+            max_value: 0,
+            max_text,
+            required,
+            opaque,
+        }
+    }
+
     EntityTypeRegistry::seal(vec![EntityType {
         name: "example:snake_checkpoint".to_owned(),
-        version: 1,
+        version: 2,
         flags: 0,
         content_hash: 0,
+        state_schema: vec![
+            text_schema("mode", 96, true, true),
+            text_schema("role", 16, true, true),
+            int_schema("checkpoint_index", 0, 63),
+            int_schema("next", -1, 63),
+            int_schema("origin_x", -1_000_000, 1_000_000),
+            int_schema("origin_y", -1_000_000, 1_000_000),
+            int_schema("z", 0, 4096),
+            int_schema("scale_percent", 1, 1000),
+            text_schema("label", 32, false, true),
+            text_schema("model", 64, false, true),
+            int_schema("expected", 0, 63),
+        ],
     }])
     .unwrap()
 }
@@ -151,7 +195,7 @@ fn two_clients_relay_nine_snake_checkpoints_and_progress() {
         let request = codec::EntityCreateRequest {
             client_seq: position as u32 + 1,
             type_symbol: symbol,
-            type_version: 1,
+            type_version: 2,
             world: 3,
             x: (position as i32 % 3) * 64,
             y: (position as i32 / 3) * 64,
@@ -208,7 +252,7 @@ fn two_clients_relay_nine_snake_checkpoints_and_progress() {
     let progress = codec::EntityCreateRequest {
         client_seq: 100,
         type_symbol: symbol,
-        type_version: 1,
+        type_version: 2,
         world: 3,
         x: 10,
         y: 20,
