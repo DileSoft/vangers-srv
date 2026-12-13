@@ -45,10 +45,11 @@ impl OnUpdate_CloseSocket for Server {
             None => return Err(CloseSocketError::PlayerNotFound(client_id).into()),
         };
 
+        let player_bind_id;
         let mut finished_packet = None;
         {
             let player = game.get_mut_player(client_id).unwrap();
-            let player_bind_id = match player.bind {
+            player_bind_id = match player.bind {
                 Some(bind) => bind.id(),
                 None => return Err(CloseSocketError::PlayerNotBind(client_id).into()),
             };
@@ -82,6 +83,17 @@ impl OnUpdate_CloseSocket for Server {
             host_changed = game.replace_host(client_id);
         }
 
+        // Clean up state owned by the leaving player, but keep host/shared
+        // entities such as checkpoints that the remaining race still needs.
+        let authority = game.authority.clone();
+        let removed_entities = game
+            .mod_entities
+            .remove_owned_by_where(player_bind_id, |entity| {
+                let role = authority.role_from_state(&entity.state);
+                authority.rule(role).delete == crate::game_config::Authority::SelfOnly
+            });
+        let notify_anchor = game.players.first().map(|player| player.client_id);
+
         // TODO: recalc game ratings
         // self.process_ratings(game.gmtype);
 
@@ -94,6 +106,12 @@ impl OnUpdate_CloseSocket for Server {
         // may need to create mode entities that the old host never created.
         if let Some((new_host, bind)) = host_changed {
             self.notify_all(new_host, &Packet::new(Action::HOST_CHANGED, &[bind]));
+        }
+        if let Some(anchor) = notify_anchor {
+            for id in removed_entities {
+                let data = id.to_u64().to_le_bytes();
+                self.notify_all(anchor, &Packet::new(Action::ENTITY_REMOVED, &data));
+            }
         }
 
         Ok(OnUpdateOk::Complete)
@@ -170,5 +188,110 @@ mod tests {
             }
         }
         assert_eq!(changed, Some(other_bind));
+    }
+
+    #[test]
+    fn close_socket_cleans_self_entities_but_keeps_host_checkpoints() {
+        use crate::client::test_client_with_queue;
+        use crate::game_config::{FieldValue, GameConfig, GameConfigField};
+        use crate::mod_entity::{EntityType, EntityTypeRegistry};
+
+        let mut srv = Server::new(Default::default());
+        let leaving_client_id: ClientID = 11;
+        let other_client_id: ClientID = 22;
+        let (leaving, _leaving_rx) = test_client_with_queue(leaving_client_id, 16);
+        let (other, mut other_rx) = test_client_with_queue(other_client_id, 16);
+        srv.clients.push(leaving);
+        srv.clients.push(other);
+
+        let mut game = Game::new(1);
+        let leaving_bind = game.attach_player(Player::new(leaving_client_id)).unwrap();
+        game.attach_player(Player::new(other_client_id));
+        let world = Rc::new(RefCell::new(World::new(3, 1000)));
+        game.worlds.push(Rc::clone(&world));
+        game.place_player(leaving_client_id, &world.borrow());
+        game.place_player(other_client_id, &world.borrow());
+
+        let text = |name: &str, value: &str| GameConfigField {
+            name: name.to_owned(),
+            value: FieldValue::Text(value.to_owned()),
+        };
+        let mut config = GameConfig {
+            mode_name: "example:test".to_owned(),
+            mode_version: 1,
+            rng_seed: 0,
+            rules_hash: 0,
+            fields: vec![
+                text("authority", "self"),
+                text("authority.role_field", "role"),
+                text("authority.checkpoint.delete", "host"),
+            ],
+        };
+        config.recompute_hash();
+        game.authority = config.authority_policy().unwrap();
+        game.game_config = Some(config);
+
+        let types = EntityTypeRegistry::seal(vec![EntityType {
+            name: "example:test".to_owned(),
+            version: 1,
+            flags: 0,
+            content_hash: 0,
+            state_schema: Vec::new(),
+        }])
+        .unwrap();
+        game.entity_types = Some(types.clone());
+        let progress = game
+            .mod_entities
+            .create_sequenced(
+                &types,
+                1,
+                0,
+                1,
+                leaving_bind,
+                3,
+                0,
+                0,
+                1,
+                vec![text("role", "progress")],
+            )
+            .unwrap();
+        let checkpoint = game
+            .mod_entities
+            .create_sequenced(
+                &types,
+                2,
+                0,
+                1,
+                leaving_bind,
+                3,
+                0,
+                0,
+                16,
+                vec![text("role", "checkpoint")],
+            )
+            .unwrap();
+        game.host_client_id = Some(leaving_client_id);
+        srv.games.insert(1, game);
+
+        srv.close_socket(&Packet::new(Action::CLOSE_SOCKET, &[]), leaving_client_id)
+            .unwrap();
+
+        let game = srv.games.get(&1).unwrap();
+        assert!(
+            game.mod_entities.get(progress).is_none(),
+            "self-owned progress is removed"
+        );
+        assert!(
+            game.mod_entities.get(checkpoint).is_some(),
+            "host-owned checkpoint survives the owner leaving"
+        );
+
+        let mut removed = Vec::new();
+        while let Ok(bytes) = other_rx.try_recv() {
+            if bytes.len() >= 11 && bytes[2] == Action::ENTITY_REMOVED as u8 {
+                removed.push(u64::from_le_bytes(bytes[3..11].try_into().unwrap()));
+            }
+        }
+        assert_eq!(removed, vec![progress.to_u64()]);
     }
 }

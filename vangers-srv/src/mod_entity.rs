@@ -457,10 +457,20 @@ impl EntityStore {
 
     /// Removes entities owned by a leaving player. World-owned entities stay.
     pub fn remove_owned_by(&mut self, owner: u8) -> Vec<EntityId> {
+        self.remove_owned_by_where(owner, |_| true)
+    }
+
+    /// Removes entities owned by a leaving player that match `remove`.
+    /// A policy-aware caller keeps host/shared entities while cleaning up
+    /// self-owned state.
+    pub fn remove_owned_by_where<F>(&mut self, owner: u8, remove: F) -> Vec<EntityId>
+    where
+        F: Fn(&ModEntity) -> bool,
+    {
         let ids = self
             .entities
             .values()
-            .filter(|entity| entity.owner == owner)
+            .filter(|entity| entity.owner == owner && remove(entity))
             .map(|entity| entity.id)
             .collect::<Vec<_>>();
         for id in &ids {
