@@ -77,12 +77,23 @@ impl OnUpdate_CloseSocket for Server {
 
         game.players.retain(|p| p.client_id != client_id);
 
+        let mut host_changed = None;
+        if game.host_client_id == Some(client_id) {
+            host_changed = game.replace_host(client_id);
+        }
+
         // TODO: recalc game ratings
         // self.process_ratings(game.gmtype);
 
         if game.players.is_empty() {
             let game_id = game.id;
             self.games.remove(&game_id);
+        }
+
+        // Tell the remaining players who is authoritative now. The new host
+        // may need to create mode entities that the old host never created.
+        if let Some((new_host, bind)) = host_changed {
+            self.notify_all(new_host, &Packet::new(Action::HOST_CHANGED, &[bind]));
         }
 
         Ok(OnUpdateOk::Complete)
@@ -121,5 +132,43 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn close_socket_promotes_host_and_notifies_remaining_players() {
+        use crate::client::test_client_with_queue;
+
+        let mut srv = Server::new(Default::default());
+        let host_client_id: ClientID = 11;
+        let other_client_id: ClientID = 22;
+        let (host, _host_rx) = test_client_with_queue(host_client_id, 16);
+        let (other, mut other_rx) = test_client_with_queue(other_client_id, 16);
+        srv.clients.push(host);
+        srv.clients.push(other);
+
+        let mut game = Game::new(1);
+        game.attach_player(Player::new(host_client_id));
+        let other_bind = game.attach_player(Player::new(other_client_id)).unwrap();
+        let world = Rc::new(RefCell::new(World::new(1, 100)));
+        game.worlds.push(Rc::clone(&world));
+        game.place_player(host_client_id, &world.borrow());
+        game.place_player(other_client_id, &world.borrow());
+        game.host_client_id = Some(host_client_id);
+        srv.games.insert(1, game);
+
+        srv.close_socket(&Packet::new(Action::CLOSE_SOCKET, &[]), host_client_id)
+            .unwrap();
+
+        let game = srv.games.get(&1).unwrap();
+        assert_eq!(game.host_client_id, Some(other_client_id));
+        assert!(game.get_player(host_client_id).is_none());
+
+        let mut changed = None;
+        while let Ok(bytes) = other_rx.try_recv() {
+            if bytes.len() >= 4 && bytes[2] == Action::HOST_CHANGED as u8 {
+                changed = Some(bytes[3]);
+            }
+        }
+        assert_eq!(changed, Some(other_bind));
     }
 }

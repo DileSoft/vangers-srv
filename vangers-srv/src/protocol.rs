@@ -85,6 +85,7 @@ pub enum Action {
     ENTITY_REMOVED = 0xDF,
     ENTITY_SNAPSHOT = 0xE0,
     Z_TIME_RESPONSE = 0xE3,
+    HOST_CHANGED = 0xE6,
 }
 
 impl Action {

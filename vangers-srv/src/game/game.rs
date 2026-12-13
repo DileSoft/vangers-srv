@@ -288,6 +288,28 @@ impl Game {
         }
     }
 
+    /// Chooses a deterministic replacement when the current host leaves the
+    /// game. Prefers a player who is currently in a world and falls back to
+    /// join order. Returns the new host's client id and player binding.
+    pub fn replace_host(&mut self, departed: ClientID) -> Option<(ClientID, u8)> {
+        if self.host_client_id != Some(departed) {
+            return None;
+        }
+        let replacement = self
+            .players
+            .iter()
+            .find(|player| player.world.is_some())
+            .or_else(|| self.players.first());
+        let Some(replacement) = replacement else {
+            self.host_client_id = None;
+            return None;
+        };
+        let client_id = replacement.client_id;
+        let bind = replacement.bind.map(|bind| bind.id()).unwrap_or(0);
+        self.host_client_id = Some(client_id);
+        Some((client_id, bind))
+    }
+
     #[allow(dead_code)]
     pub fn get_gmtype(&self) -> Type {
         match self.config {
@@ -330,5 +352,41 @@ impl RemovedPlayer {
             unicode_name,
             body,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game_with_players(players: &[ClientID]) -> Game {
+        let mut game = Game::new(1);
+        for &client_id in players {
+            game.attach_player(Player::new(client_id));
+        }
+        game
+    }
+
+    #[test]
+    fn replace_host_prefers_a_player_in_a_world() {
+        let mut game = game_with_players(&[11, 22, 33]);
+        let world = Rc::new(RefCell::new(World::new(1, 100)));
+        game.worlds.push(Rc::clone(&world));
+        // 22 is in the world, 33 is in the menu.
+        game.place_player(22, &world.borrow());
+        game.host_client_id = Some(11);
+        game.players.retain(|player| player.client_id != 11);
+
+        assert_eq!(game.replace_host(11), Some((22, 2)));
+        assert_eq!(game.host_client_id, Some(22));
+    }
+
+    #[test]
+    fn replace_host_ignores_non_host_departure() {
+        let mut game = game_with_players(&[11, 22]);
+        game.host_client_id = Some(11);
+
+        assert_eq!(game.replace_host(22), None);
+        assert_eq!(game.host_client_id, Some(11));
     }
 }

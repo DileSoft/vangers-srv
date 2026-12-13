@@ -52,24 +52,27 @@ impl OnUpdate_RestoreConnection for Server {
             )));
         }
 
-        let restored_client_id = self
-            .games
-            .get_mut_game_by_id(game_id)
-            .and_then(|game| {
-                game.players.iter_mut().find(|player| {
-                    player
-                        .bind
-                        .map(|bind| bind.id())
-                        .map(|bind_id| bind_id == player_id)
-                        .unwrap_or(false)
-                })
-            })
-            .map(|player| {
-                let old_client_id = player.client_id;
-                player.client_id = client_id;
-                player.disconnected_until = None;
-                old_client_id
+        let mut restored_client_id = None;
+        if let Some(game) = self.games.get_mut_game_by_id(game_id) {
+            let target = game.players.iter().position(|player| {
+                player
+                    .bind
+                    .map(|bind| bind.id())
+                    .map(|bind_id| bind_id == player_id)
+                    .unwrap_or(false)
             });
+            if let Some(index) = target {
+                let old_client_id = game.players[index].client_id;
+                game.players[index].client_id = client_id;
+                game.players[index].disconnected_until = None;
+                // Keep host authority attached to the player, not to the old
+                // connection id.
+                if game.host_client_id == Some(old_client_id) {
+                    game.host_client_id = Some(client_id);
+                }
+                restored_client_id = Some(old_client_id);
+            }
+        }
 
         if let Some(old_client_id) = restored_client_id {
             if old_client_id != client_id {
@@ -103,6 +106,7 @@ mod tests {
         game.get_mut_player(old_client_id)
             .unwrap()
             .disconnected_until = Some(Instant::now() + Duration::from_secs(60));
+        game.host_client_id = Some(old_client_id);
         srv.games.insert(1, game);
 
         let packet = Packet::new(
@@ -131,6 +135,7 @@ mod tests {
         assert_eq!(player.bind.unwrap().id(), bind_id);
         assert!(player.disconnected_until.is_none());
         assert!(game.get_player(old_client_id).is_none());
+        assert_eq!(game.host_client_id, Some(new_client_id));
     }
 
     #[test]

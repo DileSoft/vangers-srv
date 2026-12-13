@@ -7,7 +7,7 @@
 
 use crate::game::{Config, GameMode, Type};
 
-pub const CAPABILITY: &[u8] = b"VANGERS-GAMECONFIG/2";
+pub const CAPABILITY: &[u8] = b"VANGERS-GAMECONFIG/3";
 pub const VERSION: u16 = 1;
 pub const MAX_FIELDS: usize = 64;
 pub const MAX_NAME_LEN: usize = 64;
