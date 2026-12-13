@@ -101,7 +101,7 @@ impl OnUpdate_EntityCreate for Server {
             owner = entity.owner,
             "entity created"
         );
-        self.notify_world(client_id, world, &packet, true);
+        self.notify_world_entity(client_id, world, &entity, &packet, true);
         Ok(OnUpdateOk::Complete)
     }
 }
@@ -391,5 +391,77 @@ mod tests {
             srv.games.get(&1).unwrap().mod_entities.get(id).unwrap().x,
             11
         );
+    }
+
+    #[test]
+    fn owner_visibility_filters_entity_create_relay() {
+        use crate::client::test_client_with_queue;
+
+        let mut srv = Server::new(Default::default());
+        let (first, mut first_rx) = test_client_with_queue(7, 16);
+        let (second, mut second_rx) = test_client_with_queue(8, 16);
+        srv.clients.push(first);
+        srv.clients.push(second);
+
+        let mut game = Game::new(1);
+        game.attach_player(Player::new(7));
+        game.attach_player(Player::new(8));
+        let world = std::rc::Rc::new(std::cell::RefCell::new(World::new(3, 1000)));
+        game.worlds.push(std::rc::Rc::clone(&world));
+        game.place_player(7, &world.borrow());
+        game.place_player(8, &world.borrow());
+        game.entity_types = Some(
+            EntityTypeRegistry::seal(vec![EntityType {
+                name: "example:beacon".to_owned(),
+                version: 1,
+                flags: 0,
+                content_hash: 0,
+                state_schema: Vec::new(),
+            }])
+            .unwrap(),
+        );
+        srv.games.insert(1, game);
+
+        let create = |seq: u32, visibility: &str| codec::EntityCreateRequest {
+            client_seq: seq,
+            type_symbol: 0,
+            type_version: 1,
+            world: 3,
+            x: 10,
+            y: 20,
+            radius: 4,
+            state: vec![text_field("visibility", visibility)],
+        };
+        let drain = |rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>| {
+            let mut created = 0;
+            while let Ok(bytes) = rx.try_recv() {
+                if bytes.len() >= 3 && bytes[2] == Action::ENTITY_CREATED as u8 {
+                    created += 1;
+                }
+            }
+            created
+        };
+
+        srv.entity_create(
+            &Packet::new(
+                Action::ENTITY_CREATE,
+                &codec::serialize_create(&create(1, "owner")),
+            ),
+            7,
+        )
+        .unwrap();
+        assert_eq!(drain(&mut first_rx), 1, "owner receives its entity");
+        assert_eq!(drain(&mut second_rx), 0, "owner-only entity is hidden");
+
+        srv.entity_create(
+            &Packet::new(
+                Action::ENTITY_CREATE,
+                &codec::serialize_create(&create(2, "world")),
+            ),
+            7,
+        )
+        .unwrap();
+        assert_eq!(drain(&mut first_rx), 1);
+        assert_eq!(drain(&mut second_rx), 1, "world entity is relayed");
     }
 }

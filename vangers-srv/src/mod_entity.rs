@@ -264,6 +264,48 @@ pub struct ModEntity {
     pub client_seq: u32,
 }
 
+/// Replication visibility declared in entity state. `World` is the default and
+/// keeps the historical relay behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    World,
+    Owner,
+    Team,
+}
+
+impl ModEntity {
+    pub fn visibility(&self) -> Visibility {
+        for field in &self.state {
+            if field.name != "visibility" {
+                continue;
+            }
+            if let FieldValue::Text(text) = &field.value {
+                return match text.as_str() {
+                    "owner" => Visibility::Owner,
+                    "team" => Visibility::Team,
+                    _ => Visibility::World,
+                };
+            }
+        }
+        Visibility::World
+    }
+
+    /// Explicit team override. `None` means "use the owner's player color".
+    pub fn team(&self) -> Option<u8> {
+        for field in &self.state {
+            if field.name != "team" {
+                continue;
+            }
+            if let FieldValue::Int(value) = field.value {
+                if (0..=31).contains(&value) {
+                    return Some(value as u8);
+                }
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, ::thiserror::Error)]
 pub enum EntityStoreError {
     #[error("unknown entity type symbol {0}")]
@@ -291,6 +333,10 @@ pub enum EntityStoreError {
     FieldTextTooLong(String),
     #[error("required entity state field `{0}` is missing")]
     MissingRequiredField(String),
+    #[error("invalid entity visibility `{0}`")]
+    InvalidVisibility(String),
+    #[error("invalid entity team `{0}`")]
+    InvalidTeam(i64),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -332,6 +378,7 @@ impl EntityStore {
             });
         }
         validate_state(types, type_symbol, &state)?;
+        validate_visibility(&state)?;
 
         let index = self.free_indices.pop().unwrap_or_else(|| {
             let index = self.next_index;
@@ -427,6 +474,7 @@ impl EntityStore {
             return Err(EntityStoreError::UnknownEntity(id));
         }
         validate_state(types, stored.type_symbol, &state)?;
+        validate_visibility(&state)?;
         let entity = self
             .entities
             .get_mut(&id)
@@ -453,6 +501,16 @@ impl EntityStore {
 
     pub fn get(&self, id: EntityId) -> Option<&ModEntity> {
         self.entities.get(&id)
+    }
+
+    /// Clones every entity owned by `owner`. Cleanup uses this to keep the
+    /// visibility metadata after the records are removed.
+    pub fn owned_by(&self, owner: u8) -> Vec<ModEntity> {
+        self.entities
+            .values()
+            .filter(|entity| entity.owner == owner)
+            .cloned()
+            .collect()
     }
 
     /// Removes entities owned by a leaving player. World-owned entities stay.
@@ -492,6 +550,29 @@ impl EntityStore {
     pub fn indices(&self) -> BTreeSet<u32> {
         self.entities.keys().map(|id| id.index).collect()
     }
+}
+
+fn validate_visibility(state: &[GameConfigField]) -> Result<(), EntityStoreError> {
+    for field in state {
+        match field.name.as_str() {
+            "visibility" => match &field.value {
+                FieldValue::Text(text) if text == "world" || text == "owner" || text == "team" => {}
+                FieldValue::Text(text) => {
+                    return Err(EntityStoreError::InvalidVisibility(text.clone()));
+                }
+                _ => {
+                    return Err(EntityStoreError::InvalidVisibility("<non-text>".to_owned()));
+                }
+            },
+            "team" => match &field.value {
+                FieldValue::Int(value) if (0..=31).contains(value) => {}
+                FieldValue::Int(value) => return Err(EntityStoreError::InvalidTeam(*value)),
+                _ => return Err(EntityStoreError::InvalidTeam(-1)),
+            },
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn validate_state(

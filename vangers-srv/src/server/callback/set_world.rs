@@ -201,7 +201,7 @@ impl OnUpdate_SetWorld for Server {
             .any(|client| client.id == client_id && client.supports_entities)
         {
             if let Some(game) = self.get_game_by_clientid(client_id) {
-                for packet in entity_snapshot_packets(game, u16::from(world_id)) {
+                for packet in entity_snapshot_packets(game, u16::from(world_id), player_bind_id) {
                     self.notify_player(client_id, &packet);
                 }
             }
@@ -225,10 +225,11 @@ impl OnUpdate_SetWorld for Server {
     }
 }
 
-fn entity_snapshot_packets(game: &crate::game::Game, world: u16) -> Vec<Packet> {
+fn entity_snapshot_packets(game: &crate::game::Game, world: u16, viewer_bind: u8) -> Vec<Packet> {
     game.mod_entities
         .snapshot(world)
         .into_iter()
+        .filter(|entity| game.entity_visible_to(entity, viewer_bind))
         .map(entity_codec::serialize_entity)
         .map(|data| Packet::new(Action::ENTITY_SNAPSHOT, &data))
         .collect()
@@ -576,12 +577,79 @@ mod tests {
             .create(types, 0, 1, 1, 5, 30, 40, 3, state)
             .unwrap();
 
-        let packets = entity_snapshot_packets(&game, 4);
+        let packets = entity_snapshot_packets(&game, 4, 1);
         assert_eq!(packets.len(), 1);
         assert_eq!(packets[0].action, Action::ENTITY_SNAPSHOT);
         assert_eq!(
             entity_codec::parse_entity(&packets[0].data).unwrap().world,
             4
         );
+    }
+
+    #[test]
+    fn entity_snapshot_filters_owner_and_team_visibility() {
+        use crate::player::Body;
+
+        let mut game = Game::new(1);
+        game.attach_player(Player::new(11));
+        game.attach_player(Player::new(22));
+        game.attach_player(Player::new(33));
+        game.get_mut_player(11).unwrap().body = Some(Body::with_color(3));
+        game.get_mut_player(22).unwrap().body = Some(Body::with_color(4));
+        game.get_mut_player(33).unwrap().body = Some(Body::with_color(3));
+        game.entity_types = Some(
+            EntityTypeRegistry::seal(vec![EntityType {
+                name: "example:beacon".to_owned(),
+                version: 1,
+                flags: 0,
+                content_hash: 0,
+                state_schema: Vec::new(),
+            }])
+            .unwrap(),
+        );
+        let types = game.entity_types.as_ref().unwrap();
+        let state = |visibility: &str, team: Option<i64>| {
+            let mut state = vec![GameConfigField {
+                name: "visibility".to_owned(),
+                value: FieldValue::Text(visibility.to_owned()),
+            }];
+            if let Some(team) = team {
+                state.push(GameConfigField {
+                    name: "team".to_owned(),
+                    value: FieldValue::Int(team),
+                });
+            }
+            state
+        };
+        let world = game
+            .mod_entities
+            .create(types, 0, 1, 1, 4, 0, 0, 1, state("world", None))
+            .unwrap();
+        let owner1 = game
+            .mod_entities
+            .create(types, 0, 1, 1, 4, 0, 0, 1, state("owner", None))
+            .unwrap();
+        let owner2 = game
+            .mod_entities
+            .create(types, 0, 1, 2, 4, 0, 0, 1, state("owner", None))
+            .unwrap();
+        let team3 = game
+            .mod_entities
+            .create(types, 0, 1, 1, 4, 0, 0, 1, state("team", Some(3)))
+            .unwrap();
+        let team4 = game
+            .mod_entities
+            .create(types, 0, 1, 2, 4, 0, 0, 1, state("team", Some(4)))
+            .unwrap();
+
+        let visible = |bind: u8| {
+            entity_snapshot_packets(&game, 4, bind)
+                .into_iter()
+                .map(|packet| entity_codec::parse_entity(&packet.data).unwrap().id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visible(1), vec![world, owner1, team3]);
+        assert_eq!(visible(2), vec![world, owner2, team4]);
+        assert_eq!(visible(3), vec![world, team3]);
     }
 }

@@ -96,7 +96,7 @@ impl OnUpdate_EntityUpdate for Server {
             .expect("entity was just updated")
             .clone();
         let packet = Packet::new(Action::ENTITY_UPDATED, &codec::serialize_entity(&entity));
-        self.notify_world(client_id, world, &packet, true);
+        self.notify_world_entity(client_id, world, &entity, &packet, true);
         Ok(OnUpdateOk::Complete)
     }
 }

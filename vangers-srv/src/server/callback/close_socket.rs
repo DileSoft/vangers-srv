@@ -88,10 +88,16 @@ impl OnUpdate_CloseSocket for Server {
         let authority = game.authority.clone();
         let removed_entities = game
             .mod_entities
-            .remove_owned_by_where(player_bind_id, |entity| {
+            .owned_by(player_bind_id)
+            .into_iter()
+            .filter(|entity| {
                 let role = authority.role_from_state(&entity.state);
                 authority.rule(role).delete == crate::game_config::Authority::SelfOnly
-            });
+            })
+            .collect::<Vec<_>>();
+        for entity in &removed_entities {
+            game.mod_entities.delete(entity.id);
+        }
         let notify_anchor = game.players.first().map(|player| player.client_id);
 
         // TODO: recalc game ratings
@@ -108,9 +114,15 @@ impl OnUpdate_CloseSocket for Server {
             self.notify_all(new_host, &Packet::new(Action::HOST_CHANGED, &[bind]));
         }
         if let Some(anchor) = notify_anchor {
-            for id in removed_entities {
-                let data = id.to_u64().to_le_bytes();
-                self.notify_all(anchor, &Packet::new(Action::ENTITY_REMOVED, &data));
+            for entity in removed_entities {
+                let data = entity.id.to_u64().to_le_bytes();
+                self.notify_world_entity(
+                    anchor,
+                    entity.world as u8,
+                    &entity,
+                    &Packet::new(Action::ENTITY_REMOVED, &data),
+                    true,
+                );
             }
         }
 

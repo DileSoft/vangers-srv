@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::client::{Client, ClientID, Connection, MpscData};
 use crate::game::Game;
+use crate::mod_entity::ModEntity;
 use crate::server::callback::*;
 use crate::utils::Uptime;
 use crate::{ServerConfig, protocol::*};
@@ -278,6 +279,42 @@ impl Server {
             .iter()
             .filter(|c| client_ids.contains(&c.id))
             .for_each(|c| c.send(packet));
+    }
+
+    /// Sends a replicated entity packet only to players in the same world who
+    /// may see the entity under its declared visibility.
+    pub fn notify_world_entity(
+        &self,
+        client_id: ClientID,
+        world_id: u8,
+        entity: &ModEntity,
+        packet: &Packet,
+        include_sender: bool,
+    ) {
+        let game = match self.get_game_by_clientid(client_id) {
+            Some(game) => game,
+            None => {
+                error!(
+                    "cannot doing notify_world_entity: player with client_id=`{}` not found on the server",
+                    client_id
+                );
+                return;
+            }
+        };
+
+        let client_ids = client_ids_in_world(game, world_id, Some(client_id), include_sender)
+            .into_iter()
+            .filter(|id| {
+                game.get_player(*id)
+                    .and_then(|player| player.bind)
+                    .map(|bind| game.entity_visible_to(entity, bind.id()))
+                    .unwrap_or(false)
+            })
+            .collect::<Vec<_>>();
+        self.clients
+            .iter()
+            .filter(|client| client_ids.contains(&client.id))
+            .for_each(|client| client.send(packet));
     }
 
     /// Sends replaceable realtime `UPDATE_OBJECT` to players that are currently

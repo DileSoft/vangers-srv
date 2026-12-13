@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::client::ClientID;
 use crate::game_config::{Authority, AuthorityPolicy, GameConfig};
-use crate::mod_entity::{EntityStore, EntityTypeRegistry};
+use crate::mod_entity::{EntityStore, EntityTypeRegistry, ModEntity, Visibility};
 use crate::mod_manifest::ModManifest;
 use crate::player::{Player, Status as PlayerStatus};
 use crate::protocol::{NetTransportReceive, NetTransportSend};
@@ -285,6 +285,29 @@ impl Game {
             Authority::Host => self.host_client_id == Some(client_id),
             Authority::SelfOnly => operation == EntityOperation::Create || owner == bind,
             Authority::Shared => true,
+        }
+    }
+
+    /// Team identity for replicated visibility. The legacy player body color is
+    /// the team key; modes that do not use teams still get a stable value.
+    pub fn team_of(&self, bind: u8) -> u8 {
+        self.players
+            .iter()
+            .find(|player| player.bind.map(|bind| bind.id()) == Some(bind))
+            .and_then(|player| player.body.as_ref())
+            .map(|body| body.color)
+            .unwrap_or(0)
+    }
+
+    /// Whether `viewer_bind` may see `entity` through the snapshot/relay.
+    pub fn entity_visible_to(&self, entity: &ModEntity, viewer_bind: u8) -> bool {
+        match entity.visibility() {
+            Visibility::World => true,
+            Visibility::Owner => entity.owner == viewer_bind,
+            Visibility::Team => {
+                let team = entity.team().unwrap_or_else(|| self.team_of(entity.owner));
+                self.team_of(viewer_bind) == team
+            }
         }
     }
 

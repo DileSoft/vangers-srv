@@ -54,6 +54,7 @@ impl OnUpdate_EntityDelete for Server {
         let stored = game
             .mod_entities
             .get(request.id)
+            .cloned()
             .ok_or(EntityDeleteError::UnknownEntity(request.id))?;
         let role = game.authority.role_from_state(&stored.state).to_owned();
         let owner = stored.owner;
@@ -65,7 +66,7 @@ impl OnUpdate_EntityDelete for Server {
         let mut data = Vec::with_capacity(8);
         data.extend_from_slice(&request.id.to_u64().to_le_bytes());
         let packet = Packet::new(Action::ENTITY_REMOVED, &data);
-        self.notify_world(client_id, world, &packet, true);
+        self.notify_world_entity(client_id, world, &stored, &packet, true);
         Ok(OnUpdateOk::Complete)
     }
 }

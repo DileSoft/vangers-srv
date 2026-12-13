@@ -49,6 +49,15 @@ impl Body {
     }
 }
 
+#[cfg(test)]
+impl Body {
+    pub(crate) fn with_color(color: u8) -> Self {
+        let mut body = Self::default();
+        body.color = color;
+        body
+    }
+}
+
 impl NetTransportSend for Body {
     fn to_vangers_byte(&self) -> Vec<u8> {
         [self.kills, self.deaths, self.color, self.world]
