@@ -1,5 +1,7 @@
 # vangers-srv documentation
 
+Russian version: [ru/README.md](ru/README.md).
+
 This directory describes the current implementation of `vangers-srv`, the Rust
 relay server for Vangers multiplayer. It documents what the server does today,
 not a planned protocol or a future feature set.
@@ -18,6 +20,17 @@ run mod Lua, physics, AI, combat or win conditions.
 | [mod-entities.md](mod-entities.md) | mod manifest, entity type registry, typed game config, authority, entity store, visibility, host migration |
 | [operations.md](operations.md) | build, run, environment, Docker, logging, limits, operational behavior |
 | [testing.md](testing.md) | unit/integration/acceptance tests, UTF-8 loopback matrix, manual checklist |
+
+Русская версия:
+
+| Документ | Содержание |
+| --- | --- |
+| [ru/README.md](ru/README.md) | индекс, быстрый старт, гарантии и ограничения |
+| [ru/architecture.md](ru/architecture.md) | модель процесса, event loop, игры/игроки/миры, маршрутизация, backpressure, сохранность состояния |
+| [ru/protocol.md](ru/protocol.md) | TCP-фрейминг, handshake, согласование возможностей, каталог action-ов, payload-ы, legacy-объекты |
+| [ru/mod-entities.md](ru/mod-entities.md) | манифест, реестр типов, типизированная конфигурация, authority, хранилище сущностей, видимость, смена хоста |
+| [ru/operations.md](ru/operations.md) | сборка, запуск, окружение, Docker, логи, лимиты, диагностика |
+| [ru/testing.md](ru/testing.md) | unit/integration/acceptance-тесты, UTF-8 loopback-матрица, ручной чек-лист |
 
 ## Quick start
 

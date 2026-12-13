@@ -1,5 +1,7 @@
 # Operations
 
+Russian version: [ru/operations.md](ru/operations.md).
+
 This document covers building, running, configuring and observing
 `vangers-srv`. The protocol and internal design are in
 [protocol.md](protocol.md) and [architecture.md](architecture.md).

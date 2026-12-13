@@ -13,7 +13,8 @@ However, the server is playable and you can play with your friends using any Van
 
 ## Documentation
 
-Detailed implementation documentation lives in [`docs/`](docs/README.md):
+Detailed implementation documentation lives in [`docs/`](docs/README.md)
+(English) and [`docs/ru/`](docs/ru/README.md) (Russian):
 
 * [Architecture](docs/architecture.md) - process model, event loop, games,
   players, worlds, routing and backpressure

@@ -1,5 +1,7 @@
 # Server architecture
 
+Russian version: [ru/architecture.md](ru/architecture.md).
+
 This document describes how `vangers-srv` is put together and how a packet moves
 through it. The wire formats are in [protocol.md](protocol.md); the mod entity
 layer is in [mod-entities.md](mod-entities.md).

@@ -1,5 +1,7 @@
 # Mod entities and relay policy
 
+Russian version: [ru/mod-entities.md](ru/mod-entities.md).
+
 This document describes the server-side mod layer: how a client proves which
 mods it has, how entity types are frozen, how the relay validates state, how
 authority and visibility are enforced, and how entities survive a host change.

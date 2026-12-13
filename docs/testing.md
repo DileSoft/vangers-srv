@@ -1,5 +1,7 @@
 # Testing
 
+Russian version: [ru/testing.md](ru/testing.md).
+
 This document describes the current test coverage and the manual checks that
 complement it.
 

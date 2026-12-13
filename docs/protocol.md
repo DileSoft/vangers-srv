@@ -1,5 +1,7 @@
 # Protocol reference
 
+Russian version: [ru/protocol.md](ru/protocol.md).
+
 This document describes the protocol currently implemented by `vangers-srv`.
 It is protocol 6 with additive, capability-gated extensions. The base game
 client and the modded client use the same handshake and the same packet
