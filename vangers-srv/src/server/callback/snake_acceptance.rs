@@ -82,7 +82,7 @@ fn entity_types() -> EntityTypeRegistry {
             int_schema("scale_percent", 1, 1000),
             text_schema("label", 32, false, true),
             text_schema("model", 64, false, true),
-            int_schema("expected", 0, 63),
+            int_schema("expected", -1, 63),
         ],
     }])
     .unwrap()
@@ -314,4 +314,56 @@ fn two_clients_relay_nine_snake_checkpoints_and_progress() {
         .map(|field| field.value.as_i64())
         .unwrap();
     assert_eq!(expected, 1);
+
+    // Advance to the last checkpoint and then to the -1 finished sentinel.
+    // The declared schema must accept the sentinel or the race can never end.
+    for (revision, next) in [(2u32, 2i64), (3u32, -1i64)] {
+        let update = codec::EntityUpdateRequest {
+            id: progress_id,
+            revision,
+            x: 10,
+            y: 20,
+            radius: 1,
+            state: vec![
+                text_field("mode", "example:snake"),
+                text_field("role", "progress"),
+                int_field("expected", next),
+            ],
+        };
+        srv.on_update(
+            2,
+            Packet::new(Action::ENTITY_UPDATE, &codec::serialize_update(&update)),
+        );
+    }
+
+    let stored = srv
+        .games
+        .get_game_by_id(game_id)
+        .unwrap()
+        .mod_entities
+        .get(progress_id)
+        .unwrap();
+    assert_eq!(stored.revision, 4);
+    let expected = stored
+        .state
+        .iter()
+        .find(|field| field.name == "expected")
+        .map(|field| field.value.as_i64())
+        .unwrap();
+    assert_eq!(expected, -1, "finished progress sentinel is accepted");
+
+    let a_packets = drain(&mut rx_a);
+    let finished = a_packets
+        .iter()
+        .rev()
+        .find(|(action, _)| *action == Action::ENTITY_UPDATED as u8)
+        .expect("finished progress update relayed to host");
+    let entity = codec::parse_entity(&finished.1).unwrap();
+    let expected = entity
+        .state
+        .iter()
+        .find(|field| field.name == "expected")
+        .map(|field| field.value.as_i64())
+        .unwrap();
+    assert_eq!(expected, -1);
 }
