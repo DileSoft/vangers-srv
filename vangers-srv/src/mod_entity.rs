@@ -61,6 +61,9 @@ pub struct EntityType {
     pub name: String,
     pub version: u16,
     pub flags: u8,
+    /// Hash of the actual type definition (model, behaviour, sensors, ...).
+    /// Peers must agree on it as well as on the name/version.
+    pub content_hash: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +121,7 @@ impl EntityTypeRegistry {
             hash_string(&mut hash, &entity_type.name);
             hash_u16(&mut hash, entity_type.version);
             hash_u8(&mut hash, entity_type.flags);
+            hash_bytes(&mut hash, &entity_type.content_hash.to_le_bytes());
         }
         hash
     }
@@ -151,6 +155,8 @@ pub struct ModEntity {
     pub radius: i16,
     pub revision: u32,
     pub state: Vec<GameConfigField>,
+    /// Creation sequence used for idempotent retries. Not sent over the wire.
+    pub client_seq: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, ::thiserror::Error)]
@@ -175,6 +181,7 @@ pub struct EntityStore {
     free_indices: Vec<u32>,
     generations: HashMap<u32, u16>,
     entities: HashMap<EntityId, ModEntity>,
+    client_sequences: HashMap<(u8, u32), EntityId>,
 }
 
 impl EntityStore {
@@ -234,8 +241,53 @@ impl EntityStore {
                 radius,
                 revision: 1,
                 state,
+                client_seq: 0,
             },
         );
+        Ok(id)
+    }
+
+    /// Idempotent create used by the network path. A retry with the same
+    /// (owner, client_seq) returns the existing live entity instead of
+    /// creating a duplicate checkpoint or progress record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_sequenced(
+        &mut self,
+        types: &EntityTypeRegistry,
+        client_seq: u32,
+        type_symbol: u16,
+        type_version: u16,
+        owner: u8,
+        world: u16,
+        x: i32,
+        y: i32,
+        radius: i16,
+        state: Vec<GameConfigField>,
+    ) -> Result<EntityId, EntityStoreError> {
+        if client_seq != 0 {
+            if let Some(existing) = self.client_sequences.get(&(owner, client_seq)).copied() {
+                if self.entities.contains_key(&existing) {
+                    return Ok(existing);
+                }
+            }
+        }
+        let id = self.create(
+            types,
+            type_symbol,
+            type_version,
+            owner,
+            world,
+            x,
+            y,
+            radius,
+            state,
+        )?;
+        if client_seq != 0 {
+            if let Some(entity) = self.entities.get_mut(&id) {
+                entity.client_seq = client_seq;
+            }
+            self.client_sequences.insert((owner, client_seq), id);
+        }
         Ok(id)
     }
 
@@ -266,6 +318,10 @@ impl EntityStore {
 
     pub fn delete(&mut self, id: EntityId) -> Option<ModEntity> {
         let entity = self.entities.remove(&id)?;
+        if entity.client_seq != 0 {
+            self.client_sequences
+                .remove(&(entity.owner, entity.client_seq));
+        }
         let generation = self.generations.entry(id.index).or_insert(1);
         *generation = generation.saturating_add(1);
         self.free_indices.push(id.index);
@@ -324,7 +380,7 @@ fn validate_state(state: &[GameConfigField]) -> Result<(), EntityStoreError> {
 pub mod codec {
     use super::*;
 
-    pub const CAPABILITY: &[u8] = b"VANGERS-ENTITIES/1";
+    pub const CAPABILITY: &[u8] = b"VANGERS-ENTITIES/2";
     pub const MAX_FIELD_NAME_LEN: usize = 96;
     pub const MAX_FIELD_TEXT_LEN: usize = 256;
 
@@ -385,6 +441,7 @@ pub mod codec {
             put_string(&mut out, &entity_type.name);
             put_u16(&mut out, entity_type.version);
             out.push(entity_type.flags);
+            put_u64(&mut out, entity_type.content_hash);
         }
         out
     }
@@ -400,10 +457,12 @@ pub mod codec {
             let name = cursor.string(MAX_TYPE_NAME_LEN)?;
             let version = cursor.u16()?;
             let flags = cursor.u8()?;
+            let content_hash = cursor.u64()?;
             types.push(EntityType {
                 name,
                 version,
                 flags,
+                content_hash,
             });
         }
         cursor.finish()?;
@@ -547,6 +606,7 @@ pub mod codec {
             radius,
             revision,
             state,
+            client_seq: 0,
         })
     }
 
@@ -688,11 +748,13 @@ mod tests {
                 name: "example:snake_checkpoint".to_owned(),
                 version: 1,
                 flags: 0,
+                content_hash: 0x1111,
             },
             EntityType {
                 name: "example:beacon".to_owned(),
                 version: 1,
                 flags: 0,
+                content_hash: 0x2222,
             },
         ])
         .unwrap()
@@ -735,6 +797,36 @@ mod tests {
         assert_eq!(reused.generation, 2);
         assert!(store.get(id).is_none());
         assert!(store.get(reused).is_some());
+    }
+
+    #[test]
+    fn repeated_client_sequence_reuses_the_live_entity() {
+        let registry = types();
+        let mut store = EntityStore::default();
+        let first = store
+            .create_sequenced(&registry, 7, 1, 1, 3, 1, 10, 20, 4, state(1))
+            .unwrap();
+        let retry = store
+            .create_sequenced(&registry, 7, 1, 1, 3, 1, 999, 999, 4, state(2))
+            .unwrap();
+        assert_eq!(first, retry);
+        assert_eq!(store.snapshot(1).len(), 1);
+        assert_eq!(store.get(first).unwrap().x, 10);
+
+        let different = store
+            .create_sequenced(&registry, 8, 1, 1, 3, 1, 30, 40, 4, state(3))
+            .unwrap();
+        assert_ne!(first, different);
+        assert_eq!(store.snapshot(1).len(), 2);
+    }
+
+    #[test]
+    fn type_content_hash_changes_the_registry_hash() {
+        let registry = types();
+        let mut changed = registry.clone();
+        changed.types[0].content_hash ^= 1;
+        assert!(!changed.same_content(&registry));
+        assert_ne!(changed.hash(), registry.hash());
     }
 
     #[test]

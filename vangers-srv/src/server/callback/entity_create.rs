@@ -67,8 +67,9 @@ impl OnUpdate_EntityCreate for Server {
             .into());
         }
 
-        let id = game.mod_entities.create(
+        let id = game.mod_entities.create_sequenced(
             &types,
+            request.client_seq,
             request.type_symbol,
             request.type_version,
             bind,
@@ -130,6 +131,7 @@ mod tests {
                 name: "example:beacon".to_owned(),
                 version: 1,
                 flags: 0,
+                content_hash: 0,
             }])
             .unwrap(),
         );

@@ -39,6 +39,7 @@ fn entity_types() -> EntityTypeRegistry {
         name: "example:snake_checkpoint".to_owned(),
         version: 1,
         flags: 0,
+        content_hash: 0,
     }])
     .unwrap()
 }

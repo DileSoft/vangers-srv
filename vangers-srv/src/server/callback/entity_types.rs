@@ -107,6 +107,7 @@ mod tests {
             name: "example:beacon".to_owned(),
             version: 1,
             flags: 0,
+            content_hash: 0,
         }])
         .unwrap()
     }
@@ -155,6 +156,7 @@ mod tests {
                 name: "example:other".to_owned(),
                 version: 1,
                 flags: 0,
+                content_hash: 0,
             }])
             .unwrap(),
         );
