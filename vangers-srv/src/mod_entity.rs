@@ -31,6 +31,14 @@ fn hash_u8(hash: &mut u64, value: u8) {
     hash_bytes(hash, &[value]);
 }
 
+fn hash_u32(hash: &mut u64, value: u32) {
+    hash_bytes(hash, &value.to_le_bytes());
+}
+
+fn hash_u64(hash: &mut u64, value: u64) {
+    hash_bytes(hash, &value.to_le_bytes());
+}
+
 fn hash_u16(hash: &mut u64, value: u16) {
     hash_bytes(hash, &value.to_le_bytes());
 }
@@ -38,6 +46,34 @@ fn hash_u16(hash: &mut u64, value: u16) {
 fn hash_string(hash: &mut u64, value: &str) {
     hash_u16(hash, value.len() as u16);
     hash_bytes(hash, value.as_bytes());
+}
+
+fn hash_entity(hash: &mut u64, entity: &ModEntity) {
+    hash_u32(hash, entity.id.index);
+    hash_u16(hash, entity.id.generation);
+    hash_u16(hash, entity.type_symbol);
+    hash_u16(hash, entity.type_version);
+    hash_u8(hash, entity.owner);
+    hash_u16(hash, entity.world);
+    hash_bytes(hash, &entity.x.to_le_bytes());
+    hash_bytes(hash, &entity.y.to_le_bytes());
+    hash_bytes(hash, &entity.radius.to_le_bytes());
+    hash_u32(hash, entity.revision);
+    let mut state = entity.state.clone();
+    state.sort_by(|a, b| a.name.cmp(&b.name));
+    hash_u16(hash, state.len() as u16);
+    for field in &state {
+        hash_string(hash, &field.name);
+        hash_u8(hash, field.value.type_tag());
+        hash_bytes(hash, &field.value.as_i64().to_le_bytes());
+        hash_string(hash, field.value.as_text());
+    }
+}
+
+fn hash_event(hash: &mut u64, event: &EntityEvent) {
+    hash_u64(hash, event.seq);
+    hash_u8(hash, event.kind as u8);
+    hash_entity(hash, &event.entity);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -306,6 +342,22 @@ impl ModEntity {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntityEventKind {
+    Create = 1,
+    Update = 2,
+    Delete = 3,
+}
+
+/// One applied entity mutation. Delete keeps the removed record so a replay
+/// can reconstruct generations and the pre-delete state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityEvent {
+    pub seq: u64,
+    pub kind: EntityEventKind,
+    pub entity: ModEntity,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, ::thiserror::Error)]
 pub enum EntityStoreError {
     #[error("unknown entity type symbol {0}")]
@@ -339,13 +391,31 @@ pub enum EntityStoreError {
     InvalidTeam(i64),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EntityStore {
     next_index: u32,
     free_indices: Vec<u32>,
     generations: HashMap<u32, u16>,
     entities: HashMap<EntityId, ModEntity>,
     client_sequences: HashMap<(u8, u32), EntityId>,
+    events: Vec<EntityEvent>,
+    next_event_seq: u64,
+    event_hash: u64,
+}
+
+impl Default for EntityStore {
+    fn default() -> Self {
+        Self {
+            next_index: 0,
+            free_indices: Vec::new(),
+            generations: HashMap::new(),
+            entities: HashMap::new(),
+            client_sequences: HashMap::new(),
+            events: Vec::new(),
+            next_event_seq: 0,
+            event_hash: FNV_OFFSET,
+        }
+    }
 }
 
 impl EntityStore {
@@ -409,6 +479,12 @@ impl EntityStore {
                 client_seq: 0,
             },
         );
+        let entity = self
+            .entities
+            .get(&id)
+            .expect("entity was just inserted")
+            .clone();
+        self.append_event(EntityEventKind::Create, entity);
         Ok(id)
     }
 
@@ -484,7 +560,9 @@ impl EntityStore {
         entity.radius = radius;
         entity.state = state;
         entity.revision = entity.revision.saturating_add(1);
-        Ok(entity.revision)
+        let (revision, snapshot) = (entity.revision, entity.clone());
+        self.append_event(EntityEventKind::Update, snapshot);
+        Ok(revision)
     }
 
     pub fn delete(&mut self, id: EntityId) -> Option<ModEntity> {
@@ -496,6 +574,7 @@ impl EntityStore {
         let generation = self.generations.entry(id.index).or_insert(1);
         *generation = generation.saturating_add(1);
         self.free_indices.push(id.index);
+        self.append_event(EntityEventKind::Delete, entity.clone());
         Some(entity)
     }
 
@@ -549,6 +628,86 @@ impl EntityStore {
 
     pub fn indices(&self) -> BTreeSet<u32> {
         self.entities.keys().map(|id| id.index).collect()
+    }
+
+    pub fn event_log(&self) -> &[EntityEvent] {
+        &self.events
+    }
+
+    pub fn event_hash(&self) -> u64 {
+        self.event_hash
+    }
+
+    /// Hash a whole event stream without mutating a store. Useful for replay
+    /// validation and diagnostics.
+    pub fn hash_events(events: &[EntityEvent]) -> u64 {
+        let mut hash = FNV_OFFSET;
+        for event in events {
+            hash_event(&mut hash, event);
+        }
+        hash
+    }
+
+    /// Rebuilds a store from its deterministic event log. Generations include
+    /// deleted records so subsequent id allocation matches the original.
+    pub fn replay(events: &[EntityEvent]) -> Self {
+        let mut store = Self::default();
+        for event in events {
+            match event.kind {
+                EntityEventKind::Create | EntityEventKind::Update => {
+                    store.entities.insert(event.entity.id, event.entity.clone());
+                }
+                EntityEventKind::Delete => {
+                    store.entities.remove(&event.entity.id);
+                }
+            }
+            let generation = store.generations.entry(event.entity.id.index).or_insert(1);
+            *generation = (*generation).max(event.entity.id.generation);
+        }
+        store.rebuild_indices();
+        // Keep the original high-water mark even when the newest entity was
+        // deleted; future id allocation then follows the same path.
+        store.next_index = events
+            .iter()
+            .map(|event| event.entity.id.index)
+            .max()
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        store.free_indices = (0..store.next_index)
+            .filter(|index| !store.entities.keys().any(|id| id.index == *index))
+            .collect();
+        store.free_indices.sort_unstable();
+        store.events = events.to_vec();
+        store.next_event_seq = events.last().map(|event| event.seq).unwrap_or(0);
+        store.event_hash = Self::hash_events(events);
+        store
+    }
+
+    fn append_event(&mut self, kind: EntityEventKind, entity: ModEntity) {
+        self.next_event_seq = self.next_event_seq.saturating_add(1);
+        let event = EntityEvent {
+            seq: self.next_event_seq,
+            kind,
+            entity,
+        };
+        hash_event(&mut self.event_hash, &event);
+        self.events.push(event);
+    }
+
+    fn rebuild_indices(&mut self) {
+        let max_index = self.entities.keys().map(|id| id.index).max();
+        self.next_index = max_index.map(|index| index + 1).unwrap_or(0);
+        self.free_indices = (0..self.next_index)
+            .filter(|index| !self.entities.keys().any(|id| id.index == *index))
+            .collect();
+        self.free_indices.sort_unstable();
+        self.client_sequences.clear();
+        for entity in self.entities.values() {
+            if entity.client_seq != 0 {
+                self.client_sequences
+                    .insert((entity.owner, entity.client_seq), entity.id);
+            }
+        }
     }
 }
 
@@ -1411,5 +1570,42 @@ mod tests {
         assert_eq!(removed, vec![player]);
         assert!(store.get(world).is_some());
         assert!(store.get(other_world).is_some());
+    }
+
+    #[test]
+    fn event_log_replays_to_the_same_state_and_hash() {
+        let registry = types();
+        let mut store = EntityStore::default();
+        let first = store
+            .create(&registry, 1, 1, 1, 3, 10, 20, 4, state(1))
+            .unwrap();
+        store
+            .update(&registry, first, 1, 11, 21, 4, state(2))
+            .unwrap();
+        let second = store
+            .create(&registry, 0, 1, 2, 3, 30, 40, 4, state(3))
+            .unwrap();
+        store.delete(first).unwrap();
+
+        let events = store.event_log().to_vec();
+        assert_eq!(events.len(), 4);
+        let replayed = EntityStore::replay(&events);
+        assert_eq!(replayed.event_hash(), store.event_hash());
+        assert_eq!(replayed.len(), store.len());
+        assert_eq!(replayed.get(second), store.get(second));
+        assert!(replayed.get(first).is_none());
+        assert_eq!(replayed.event_log(), store.event_log());
+    }
+
+    #[test]
+    fn event_log_hash_detects_divergence() {
+        let registry = types();
+        let mut store = EntityStore::default();
+        store
+            .create(&registry, 1, 1, 1, 3, 10, 20, 4, state(1))
+            .unwrap();
+        let mut events = store.event_log().to_vec();
+        events[0].entity.x += 1;
+        assert_ne!(EntityStore::hash_events(&events), store.event_hash());
     }
 }
