@@ -5,7 +5,7 @@ use std::ffi::CStr;
 use std::rc::Rc;
 
 use crate::client::ClientID;
-use crate::game_config::GameConfig;
+use crate::game_config::{Authority, AuthorityPolicy, GameConfig};
 use crate::mod_entity::{EntityStore, EntityTypeRegistry};
 use crate::mod_manifest::ModManifest;
 use crate::player::{Player, Status as PlayerStatus};
@@ -23,6 +23,13 @@ const MIN_PLAYER_ID: u8 = 1u8;
 
 pub type GameID = u32;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntityOperation {
+    Create,
+    Update,
+    Delete,
+}
+
 pub struct Game {
     pub id: GameID,
     pub name: Vec<u8>,
@@ -32,6 +39,10 @@ pub struct Game {
     pub birth_time: Uptime,
     pub config: Option<Config>,
     pub game_config: Option<GameConfig>,
+    /// Client that configured the game. Host-authority entities may only be
+    /// created or modified by it.
+    pub host_client_id: Option<ClientID>,
+    pub authority: AuthorityPolicy,
     pub mod_manifest: ModManifest,
     pub entity_types: Option<EntityTypeRegistry>,
     pub mod_entities: EntityStore,
@@ -81,6 +92,8 @@ impl Game {
             birth_time: Uptime::new(),
             config: None, // used_players_ids: 0,
             game_config: None,
+            host_client_id: None,
+            authority: AuthorityPolicy::default(),
             mod_manifest: ModManifest::default(),
             entity_types: None,
             mod_entities: EntityStore::default(),
@@ -241,9 +254,38 @@ impl Game {
             return Err("already configured");
         }
 
-        self.game_config = Some(typed.unwrap_or_else(|| GameConfig::from_legacy(&config)));
+        let typed = typed.unwrap_or_else(|| GameConfig::from_legacy(&config));
+        let authority = typed
+            .authority_policy()
+            .map_err(|_| "invalid authority policy")?;
+        self.authority = authority;
+        self.game_config = Some(typed);
         self.config = Some(config);
         Ok(())
+    }
+
+    /// Enforces the mode's declared authority for a replicated entity action.
+    /// `owner` is the stored entity owner; it is ignored for creates because
+    /// the creating client becomes the owner.
+    pub fn authorize_entity(
+        &self,
+        client_id: ClientID,
+        bind: u8,
+        operation: EntityOperation,
+        role: &str,
+        owner: u8,
+    ) -> bool {
+        let rule = self.authority.rule(role);
+        let authority = match operation {
+            EntityOperation::Create => rule.create,
+            EntityOperation::Update => rule.update,
+            EntityOperation::Delete => rule.delete,
+        };
+        match authority {
+            Authority::Host => self.host_client_id == Some(client_id),
+            Authority::SelfOnly => operation == EntityOperation::Create || owner == bind,
+            Authority::Shared => true,
+        }
     }
 
     #[allow(dead_code)]

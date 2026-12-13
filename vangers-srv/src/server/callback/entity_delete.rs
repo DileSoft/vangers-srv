@@ -1,5 +1,6 @@
 use crate::Server;
 use crate::client::ClientID;
+use crate::game::EntityOperation;
 use crate::mod_entity::codec;
 use crate::protocol::{Action, Packet};
 
@@ -13,8 +14,8 @@ pub enum EntityDeleteError {
     NoWorld(ClientID),
     #[error("entity `{0:?}` does not exist")]
     UnknownEntity(crate::mod_entity::EntityId),
-    #[error("entity `{0:?}` is owned by player {1}, not by {2}")]
-    NotOwner(crate::mod_entity::EntityId, u8, u8),
+    #[error("client `{0}` is not authoritative to delete role `{1}`")]
+    NotAuthoritative(ClientID, String),
     #[error("entity delete payload is malformed: {0}")]
     Malformed(String),
 }
@@ -54,8 +55,10 @@ impl OnUpdate_EntityDelete for Server {
             .mod_entities
             .get(request.id)
             .ok_or(EntityDeleteError::UnknownEntity(request.id))?;
-        if stored.owner != bind {
-            return Err(EntityDeleteError::NotOwner(request.id, stored.owner, bind).into());
+        let role = game.authority.role_from_state(&stored.state).to_owned();
+        let owner = stored.owner;
+        if !game.authorize_entity(client_id, bind, EntityOperation::Delete, &role, owner) {
+            return Err(EntityDeleteError::NotAuthoritative(client_id, role).into());
         }
         game.mod_entities.delete(request.id);
 

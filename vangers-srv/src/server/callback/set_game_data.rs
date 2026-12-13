@@ -85,6 +85,9 @@ impl OnUpdate_SetGameData for Server {
         };
         game.set_config(legacy, typed)
             .map_err(SetGameDataError::SliceToGameConfigParse)?;
+        // The client that configures the game becomes the host for declared
+        // host-authority entities. Host migration is a later hardening item.
+        game.host_client_id = Some(client_id);
         info!(
             "changed config for game_id=`{}`: {:?}",
             game.id, game.config
@@ -162,6 +165,7 @@ mod tests {
         let game = srv.games.get_game_by_id(1).unwrap();
         assert!(game.config.is_some());
         assert_eq!(game.game_config.as_ref(), Some(&typed));
+        assert_eq!(game.host_client_id, Some(client_id));
     }
 
     #[test]

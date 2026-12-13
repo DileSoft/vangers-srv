@@ -49,12 +49,7 @@ fn entity_types() -> EntityTypeRegistry {
         }
     }
 
-    fn text_schema(
-        name: &str,
-        max_text: u16,
-        required: bool,
-        opaque: bool,
-    ) -> EntityFieldSchema {
+    fn text_schema(name: &str, max_text: u16, required: bool, opaque: bool) -> EntityFieldSchema {
         EntityFieldSchema {
             name: name.to_owned(),
             field_type: EntityFieldType::Text,
@@ -96,6 +91,14 @@ fn typed_snake() -> GameConfig {
         rules_hash: 0,
         fields: vec![
             int_field("checkpoints_number", 9),
+            text_field("authority", "self"),
+            text_field("authority.role_field", "role"),
+            text_field("authority.checkpoint.create", "host"),
+            text_field("authority.checkpoint.update", "host"),
+            text_field("authority.checkpoint.delete", "host"),
+            text_field("authority.progress.create", "self"),
+            text_field("authority.progress.update", "self"),
+            text_field("authority.progress.delete", "self"),
             int_field("mode_schema_hash", 0x55aa),
         ],
     };
@@ -188,6 +191,44 @@ fn two_clients_relay_nine_snake_checkpoints_and_progress() {
         .symbol("example:snake_checkpoint")
         .unwrap();
 
+    assert_eq!(
+        srv.games.get_game_by_id(game_id).unwrap().host_client_id,
+        Some(1),
+        "the configuring client is the host"
+    );
+
+    // A joiner must not be able to spoof a host-authority checkpoint.
+    let spoof = codec::EntityCreateRequest {
+        client_seq: 999,
+        type_symbol: symbol,
+        type_version: 2,
+        world: 3,
+        x: 0,
+        y: 0,
+        radius: 16,
+        state: vec![
+            text_field("mode", "example:snake"),
+            text_field("role", "checkpoint"),
+            int_field("checkpoint_index", 0),
+            int_field("next", 1),
+        ],
+    };
+    srv.on_update(
+        2,
+        Packet::new(Action::ENTITY_CREATE, &codec::serialize_create(&spoof)),
+    );
+    assert_eq!(
+        srv.games
+            .get_game_by_id(game_id)
+            .unwrap()
+            .mod_entities
+            .len(),
+        0,
+        "non-host checkpoint create is rejected"
+    );
+    drain(&mut rx_a);
+    drain(&mut rx_b);
+
     // Snake order: 0->1->2->5->4->3->6->7->8.
     let order = [0i64, 1, 2, 5, 4, 3, 6, 7, 8];
     let next = [1i64, 2, 5, 4, 3, 6, 7, 8, -1];
@@ -247,6 +288,41 @@ fn two_clients_relay_nine_snake_checkpoints_and_progress() {
             .unwrap();
         assert!(order.contains(&index));
     }
+
+    // Repeating a create with the same (owner, client_seq) is idempotent: the
+    // relay returns the existing entity instead of inserting a duplicate.
+    let duplicate = codec::EntityCreateRequest {
+        client_seq: 1,
+        type_symbol: symbol,
+        type_version: 2,
+        world: 3,
+        x: 0,
+        y: 0,
+        radius: 16,
+        state: vec![
+            text_field("mode", "example:snake"),
+            text_field("role", "checkpoint"),
+            int_field("checkpoint_index", order[0]),
+            int_field("next", next[0]),
+            text_field("label", "#0"),
+            text_field("model", "vxod10"),
+        ],
+    };
+    srv.on_update(
+        1,
+        Packet::new(Action::ENTITY_CREATE, &codec::serialize_create(&duplicate)),
+    );
+    assert_eq!(
+        srv.games
+            .get_game_by_id(game_id)
+            .unwrap()
+            .mod_entities
+            .len(),
+        9,
+        "duplicate create does not insert a new entity"
+    );
+    drain(&mut rx_a);
+    drain(&mut rx_b);
 
     // The joiner creates and advances its own progress entity.
     let progress = codec::EntityCreateRequest {
@@ -314,6 +390,45 @@ fn two_clients_relay_nine_snake_checkpoints_and_progress() {
         .map(|field| field.value.as_i64())
         .unwrap();
     assert_eq!(expected, 1);
+
+    // The progress role is self-authority: even the host must not rewrite
+    // another player's progress.
+    let host_update = codec::EntityUpdateRequest {
+        id: progress_id,
+        revision: 2,
+        x: 10,
+        y: 20,
+        radius: 1,
+        state: vec![
+            text_field("mode", "example:snake"),
+            text_field("role", "progress"),
+            int_field("expected", 5),
+        ],
+    };
+    srv.on_update(
+        1,
+        Packet::new(
+            Action::ENTITY_UPDATE,
+            &codec::serialize_update(&host_update),
+        ),
+    );
+    let stored = srv
+        .games
+        .get_game_by_id(game_id)
+        .unwrap()
+        .mod_entities
+        .get(progress_id)
+        .unwrap();
+    assert_eq!(
+        stored
+            .state
+            .iter()
+            .find(|field| field.name == "expected")
+            .map(|field| field.value.as_i64()),
+        Some(1),
+        "host progress rewrite is rejected"
+    );
+    assert_eq!(stored.revision, 2, "rejected update does not bump revision");
 
     // Advance to the last checkpoint and then to the -1 finished sentinel.
     // The declared schema must accept the sentinel or the race can never end.

@@ -2,6 +2,7 @@ use ::tracing::info;
 
 use crate::Server;
 use crate::client::ClientID;
+use crate::game::EntityOperation;
 use crate::mod_entity::EntityStoreError;
 use crate::mod_entity::codec;
 use crate::protocol::{Action, Packet};
@@ -20,6 +21,8 @@ pub enum EntityCreateError {
     WrongWorld { requested: u16, actual: u8 },
     #[error("entity store: {0}")]
     Store(#[from] EntityStoreError),
+    #[error("client `{0}` is not authoritative to create role `{1}`")]
+    NotAuthoritative(ClientID, String),
     #[error("entity create payload is malformed: {0}")]
     Malformed(String),
 }
@@ -66,6 +69,10 @@ impl OnUpdate_EntityCreate for Server {
             }
             .into());
         }
+        let role = game.authority.role_from_state(&request.state).to_owned();
+        if !game.authorize_entity(client_id, bind, EntityOperation::Create, &role, 0) {
+            return Err(EntityCreateError::NotAuthoritative(client_id, role).into());
+        }
 
         let id = game.mod_entities.create_sequenced(
             &types,
@@ -103,10 +110,12 @@ impl OnUpdate_EntityCreate for Server {
 mod tests {
     use super::*;
     use crate::game::{Game, World};
-    use crate::game_config::{FieldValue, GameConfigField};
+    use crate::game_config::{FieldValue, GameConfig, GameConfigField};
     use crate::mod_entity::{EntityType, EntityTypeRegistry};
     use crate::player::Player;
+    use crate::server::callback::entity_delete::EntityDeleteError;
     use crate::server::callback::entity_delete::OnUpdate_EntityDelete;
+    use crate::server::callback::entity_update::EntityUpdateError;
     use crate::server::callback::entity_update::OnUpdate_EntityUpdate;
 
     fn field(value: i64) -> Vec<GameConfigField> {
@@ -114,6 +123,66 @@ mod tests {
             name: "index".to_owned(),
             value: FieldValue::Int(value),
         }]
+    }
+
+    fn text_field(name: &str, value: &str) -> GameConfigField {
+        GameConfigField {
+            name: name.to_owned(),
+            value: FieldValue::Text(value.to_owned()),
+        }
+    }
+
+    fn role_state(role: &str) -> Vec<GameConfigField> {
+        vec![
+            GameConfigField {
+                name: "index".to_owned(),
+                value: FieldValue::Int(1),
+            },
+            text_field("role", role),
+        ]
+    }
+
+    fn create_packet(client_seq: u32, role: &str) -> Packet {
+        let create = codec::EntityCreateRequest {
+            client_seq,
+            type_symbol: 0,
+            type_version: 1,
+            world: 3,
+            x: 10,
+            y: 20,
+            radius: 4,
+            state: role_state(role),
+        };
+        Packet::new(Action::ENTITY_CREATE, &codec::serialize_create(&create))
+    }
+
+    fn attach_player(srv: &mut Server, client_id: ClientID) {
+        srv.clients
+            .push(crate::client::test_client_with_id(client_id));
+        let game = srv.games.get_mut(&1).unwrap();
+        game.attach_player(Player::new(client_id));
+        let world = std::rc::Rc::clone(&game.worlds[0]);
+        game.place_player(client_id, &world.borrow());
+    }
+
+    fn install_authority(srv: &mut Server, host: ClientID, fields: Vec<GameConfigField>) {
+        let mut config = GameConfig {
+            mode_name: "example:test".to_owned(),
+            mode_version: 1,
+            rng_seed: 0,
+            rules_hash: 0,
+            fields,
+        };
+        config.recompute_hash();
+        let policy = config.authority_policy().unwrap();
+        let game = srv.games.get_mut(&1).unwrap();
+        game.game_config = Some(config);
+        game.authority = policy;
+        game.host_client_id = Some(host);
+    }
+
+    fn only_id(srv: &Server) -> crate::mod_entity::EntityId {
+        srv.games.get(&1).unwrap().mod_entities.snapshot(3)[0].id
     }
 
     fn setup() -> Server {
@@ -189,5 +258,138 @@ mod tests {
         )
         .unwrap();
         assert_eq!(srv.games.get(&1).unwrap().mod_entities.len(), 0);
+    }
+
+    fn checkpoint_authority() -> Vec<GameConfigField> {
+        vec![
+            text_field("authority", "self"),
+            text_field("authority.role_field", "role"),
+            text_field("authority.checkpoint.create", "host"),
+            text_field("authority.checkpoint.update", "host"),
+            text_field("authority.checkpoint.delete", "host"),
+        ]
+    }
+
+    #[test]
+    fn host_authority_rejects_non_host_creates() {
+        let mut srv = setup();
+        attach_player(&mut srv, 8);
+        install_authority(&mut srv, 7, checkpoint_authority());
+
+        let error = srv
+            .entity_create(&create_packet(1, "checkpoint"), 8)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            OnUpdateError::EntityCreateError(EntityCreateError::NotAuthoritative(8, _))
+        ));
+        assert_eq!(srv.games.get(&1).unwrap().mod_entities.len(), 0);
+
+        srv.entity_create(&create_packet(2, "checkpoint"), 7)
+            .unwrap();
+        assert_eq!(srv.games.get(&1).unwrap().mod_entities.len(), 1);
+    }
+
+    #[test]
+    fn host_authority_rejects_non_host_updates_and_deletes() {
+        let mut srv = setup();
+        attach_player(&mut srv, 8);
+        install_authority(&mut srv, 7, checkpoint_authority());
+        srv.entity_create(&create_packet(1, "checkpoint"), 7)
+            .unwrap();
+        let id = only_id(&srv);
+
+        let update = codec::EntityUpdateRequest {
+            id,
+            revision: 1,
+            x: 11,
+            y: 21,
+            radius: 4,
+            state: role_state("checkpoint"),
+        };
+        let error = srv
+            .entity_update(
+                &Packet::new(Action::ENTITY_UPDATE, &codec::serialize_update(&update)),
+                8,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            OnUpdateError::EntityUpdateError(EntityUpdateError::NotAuthoritative(8, _))
+        ));
+        srv.entity_update(
+            &Packet::new(Action::ENTITY_UPDATE, &codec::serialize_update(&update)),
+            7,
+        )
+        .unwrap();
+
+        let delete = Packet::new(
+            Action::ENTITY_DELETE,
+            &codec::serialize_delete(codec::EntityDeleteRequest { id }),
+        );
+        let error = srv.entity_delete(&delete, 8).unwrap_err();
+        assert!(matches!(
+            error,
+            OnUpdateError::EntityDeleteError(EntityDeleteError::NotAuthoritative(8, _))
+        ));
+        assert_eq!(srv.games.get(&1).unwrap().mod_entities.len(), 1);
+        srv.entity_delete(&delete, 7).unwrap();
+        assert_eq!(srv.games.get(&1).unwrap().mod_entities.len(), 0);
+    }
+
+    #[test]
+    fn self_authority_rejects_cross_owner_updates() {
+        let mut srv = setup();
+        attach_player(&mut srv, 8);
+        srv.entity_create(&create_packet(1, "progress"), 7).unwrap();
+        let id = only_id(&srv);
+        let update = codec::EntityUpdateRequest {
+            id,
+            revision: 1,
+            x: 11,
+            y: 21,
+            radius: 4,
+            state: role_state("progress"),
+        };
+        let error = srv
+            .entity_update(
+                &Packet::new(Action::ENTITY_UPDATE, &codec::serialize_update(&update)),
+                8,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            OnUpdateError::EntityUpdateError(EntityUpdateError::NotAuthoritative(8, _))
+        ));
+        assert_eq!(
+            srv.games.get(&1).unwrap().mod_entities.get(id).unwrap().x,
+            10
+        );
+    }
+
+    #[test]
+    fn shared_authority_allows_cross_owner_updates() {
+        let mut srv = setup();
+        attach_player(&mut srv, 8);
+        install_authority(&mut srv, 7, vec![text_field("authority", "shared")]);
+        srv.entity_create(&create_packet(1, "progress"), 7).unwrap();
+        let id = only_id(&srv);
+        let update = codec::EntityUpdateRequest {
+            id,
+            revision: 1,
+            x: 11,
+            y: 21,
+            radius: 4,
+            state: role_state("progress"),
+        };
+        srv.entity_update(
+            &Packet::new(Action::ENTITY_UPDATE, &codec::serialize_update(&update)),
+            8,
+        )
+        .unwrap();
+        assert_eq!(
+            srv.games.get(&1).unwrap().mod_entities.get(id).unwrap().x,
+            11
+        );
     }
 }

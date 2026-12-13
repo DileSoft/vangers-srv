@@ -7,11 +7,19 @@
 
 use crate::game::{Config, GameMode, Type};
 
-pub const CAPABILITY: &[u8] = b"VANGERS-GAMECONFIG/1";
+pub const CAPABILITY: &[u8] = b"VANGERS-GAMECONFIG/2";
 pub const VERSION: u16 = 1;
 pub const MAX_FIELDS: usize = 64;
 pub const MAX_NAME_LEN: usize = 64;
 pub const MAX_TEXT_LEN: usize = 256;
+
+// Reserved config fields that carry the mode authority policy. Mod field names
+// are identifiers without dots, so they cannot collide with these.
+pub const AUTHORITY_FIELD: &str = "authority";
+pub const AUTHORITY_ROLE_FIELD: &str = "authority.role_field";
+pub const AUTHORITY_ROLE_PREFIX: &str = "authority.";
+
+const MAX_AUTHORITY_ROLE_LEN: usize = 32;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -54,6 +62,177 @@ pub struct GameConfigField {
     pub value: FieldValue,
 }
 
+/// Who may create/update/delete a replicated entity of a declared role. The
+/// relay enforces the mode's declared policy without simulating the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authority {
+    /// The entity owner is authoritative.
+    SelfOnly,
+    /// Only the client that configured the game may create or modify it.
+    Host,
+    /// Any client in the game may create or modify it.
+    Shared,
+}
+
+impl Authority {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "self" => Some(Self::SelfOnly),
+            "host" => Some(Self::Host),
+            "shared" => Some(Self::Shared),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SelfOnly => "self",
+            Self::Host => "host",
+            Self::Shared => "shared",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthorityRule {
+    pub create: Authority,
+    pub update: Authority,
+    pub delete: Authority,
+}
+
+impl AuthorityRule {
+    pub fn uniform(authority: Authority) -> Self {
+        Self {
+            create: authority,
+            update: authority,
+            delete: authority,
+        }
+    }
+}
+
+/// Declarative authority policy carried by the typed game config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityPolicy {
+    pub role_field: String,
+    pub default: Authority,
+    rules: std::collections::HashMap<String, AuthorityRule>,
+}
+
+impl Default for AuthorityPolicy {
+    fn default() -> Self {
+        Self {
+            role_field: "role".to_owned(),
+            default: Authority::SelfOnly,
+            rules: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl AuthorityPolicy {
+    pub fn rule(&self, role: &str) -> AuthorityRule {
+        self.rules
+            .get(role)
+            .copied()
+            .unwrap_or_else(|| AuthorityRule::uniform(self.default))
+    }
+
+    /// Reads the declared role from replicated entity state.
+    pub fn role_from_state<'a>(&self, state: &'a [GameConfigField]) -> &'a str {
+        state
+            .iter()
+            .find(|field| field.name == self.role_field)
+            .map(|field| field.value.as_text())
+            .unwrap_or("")
+    }
+
+    pub fn parse(config: &GameConfig) -> Result<Self, GameConfigError> {
+        let mut policy = Self::default();
+        for field in &config.fields {
+            if field.name == AUTHORITY_FIELD {
+                let text = authority_text(&field.name, &field.value)?;
+                policy.default = Authority::parse(text).ok_or_else(|| {
+                    GameConfigError::InvalidAuthority(format!("unknown authority `{text}`"))
+                })?;
+            } else if field.name == AUTHORITY_ROLE_FIELD {
+                let text = authority_text(&field.name, &field.value)?;
+                if !is_identifier(text) {
+                    return Err(GameConfigError::InvalidAuthority(
+                        "role field must be an identifier".to_owned(),
+                    ));
+                }
+                policy.role_field = text.to_owned();
+            }
+        }
+        // Rule fields default to the mode authority, so parse them after the
+        // default regardless of wire field order.
+        for field in &config.fields {
+            let Some(rest) = field.name.strip_prefix(AUTHORITY_ROLE_PREFIX) else {
+                continue;
+            };
+            if field.name == AUTHORITY_ROLE_FIELD {
+                continue;
+            }
+            let Some((role, operation)) = rest.split_once('.') else {
+                return Err(GameConfigError::InvalidAuthority(format!(
+                    "malformed authority field `{}`",
+                    field.name
+                )));
+            };
+            if !is_identifier(role) || role.len() > MAX_AUTHORITY_ROLE_LEN {
+                return Err(GameConfigError::InvalidAuthority(format!(
+                    "invalid authority role `{role}`"
+                )));
+            }
+            if operation.contains('.') {
+                return Err(GameConfigError::InvalidAuthority(format!(
+                    "malformed authority field `{}`",
+                    field.name
+                )));
+            }
+            let text = authority_text(&field.name, &field.value)?;
+            let authority = Authority::parse(text).ok_or_else(|| {
+                GameConfigError::InvalidAuthority(format!(
+                    "unknown authority `{text}` in `{}`",
+                    field.name
+                ))
+            })?;
+            let rule = policy
+                .rules
+                .entry(role.to_owned())
+                .or_insert_with(|| AuthorityRule::uniform(policy.default));
+            match operation {
+                "create" => rule.create = authority,
+                "update" => rule.update = authority,
+                "delete" => rule.delete = authority,
+                _ => {
+                    return Err(GameConfigError::InvalidAuthority(format!(
+                        "unknown authority operation `{operation}`"
+                    )));
+                }
+            }
+        }
+        Ok(policy)
+    }
+}
+
+fn authority_text<'a>(name: &str, value: &'a FieldValue) -> Result<&'a str, GameConfigError> {
+    match value {
+        FieldValue::Text(text) => Ok(text),
+        _ => Err(GameConfigError::InvalidAuthority(format!(
+            "`{name}` must be text"
+        ))),
+    }
+}
+
+fn is_identifier(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_NAME_LEN
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameConfig {
     pub mode_name: String,
@@ -83,6 +262,8 @@ pub enum GameConfigError {
     TrailingBytes,
     #[error("game config rules hash mismatch")]
     HashMismatch,
+    #[error("invalid authority policy: {0}")]
+    InvalidAuthority(String),
 }
 
 impl GameConfig {
@@ -163,6 +344,12 @@ impl GameConfig {
             && self.fields == other.fields
     }
 
+    /// Parses and validates the declarative authority policy. Legacy typed
+    /// configs without authority fields keep the owner-based default.
+    pub fn authority_policy(&self) -> Result<AuthorityPolicy, GameConfigError> {
+        AuthorityPolicy::parse(self)
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut sorted = self.clone();
         sorted.recompute_hash();
@@ -233,6 +420,7 @@ impl GameConfig {
         if parsed.rules_hash != declared_hash {
             return Err(GameConfigError::HashMismatch);
         }
+        parsed.authority_policy()?;
         Ok(parsed)
     }
 }
@@ -477,5 +665,88 @@ mod tests {
         };
         let typed = GameConfig::from_legacy(&config);
         assert_eq!(typed.rules_hash, 3_897_653_039_371_294_987);
+    }
+
+    fn text_field(name: &str, value: &str) -> GameConfigField {
+        GameConfigField {
+            name: name.to_owned(),
+            value: FieldValue::Text(value.to_owned()),
+        }
+    }
+
+    fn int_field(name: &str, value: i64) -> GameConfigField {
+        GameConfigField {
+            name: name.to_owned(),
+            value: FieldValue::Int(value),
+        }
+    }
+
+    fn authority_config(fields: Vec<GameConfigField>) -> GameConfig {
+        let mut config = GameConfig {
+            mode_name: "example:snake".to_owned(),
+            mode_version: 1,
+            rng_seed: 7,
+            rules_hash: 0,
+            fields,
+        };
+        config.recompute_hash();
+        config
+    }
+
+    #[test]
+    fn parses_declarative_authority_policy() {
+        let config = authority_config(vec![
+            text_field("authority", "self"),
+            text_field("authority.role_field", "kind"),
+            text_field("authority.checkpoint.create", "host"),
+            text_field("authority.checkpoint.update", "host"),
+            text_field("authority.progress.create", "self"),
+            text_field("authority.progress.update", "shared"),
+        ]);
+        let policy = config.authority_policy().unwrap();
+        assert_eq!(policy.role_field, "kind");
+        assert_eq!(policy.default, Authority::SelfOnly);
+        let checkpoint = policy.rule("checkpoint");
+        assert_eq!(checkpoint.create, Authority::Host);
+        assert_eq!(checkpoint.update, Authority::Host);
+        assert_eq!(checkpoint.delete, Authority::SelfOnly);
+        let progress = policy.rule("progress");
+        assert_eq!(progress.create, Authority::SelfOnly);
+        assert_eq!(progress.update, Authority::Shared);
+        assert_eq!(policy.rule("unknown").create, Authority::SelfOnly);
+
+        let state = vec![text_field("kind", "progress"), int_field("expected", 1)];
+        assert_eq!(policy.role_from_state(&state), "progress");
+        assert_eq!(policy.role_from_state(&[]), "");
+    }
+
+    #[test]
+    fn rejects_invalid_authority_policy() {
+        let invalid = [
+            vec![text_field("authority", "everyone")],
+            vec![text_field("authority.checkpoint.execute", "host")],
+            vec![text_field("authority.role_field", "bad name")],
+            vec![int_field("authority", 1)],
+        ];
+        for fields in invalid {
+            let config = authority_config(fields);
+            assert!(matches!(
+                config.authority_policy(),
+                Err(GameConfigError::InvalidAuthority(_))
+            ));
+            assert!(matches!(
+                GameConfig::from_bytes(&config.to_bytes()),
+                Err(GameConfigError::InvalidAuthority(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn legacy_typed_config_keeps_self_authority() {
+        let config = GameConfig::from_legacy(&passembloss());
+        let policy = config.authority_policy().unwrap();
+        assert_eq!(policy.role_field, "role");
+        assert_eq!(policy.default, Authority::SelfOnly);
+        assert_eq!(policy.rule("anything").update, Authority::SelfOnly);
     }
 }

@@ -1,5 +1,6 @@
 use crate::Server;
 use crate::client::ClientID;
+use crate::game::EntityOperation;
 use crate::mod_entity::EntityStoreError;
 use crate::mod_entity::codec;
 use crate::protocol::{Action, Packet};
@@ -16,8 +17,8 @@ pub enum EntityUpdateError {
     NoWorld(ClientID),
     #[error("entity `{0:?}` does not exist")]
     UnknownEntity(crate::mod_entity::EntityId),
-    #[error("entity `{0:?}` is owned by player {1}, not by {2}")]
-    NotOwner(crate::mod_entity::EntityId, u8, u8),
+    #[error("client `{0}` is not authoritative to update role `{1}`")]
+    NotAuthoritative(ClientID, String),
     #[error("entity `{0:?}` belongs to world {1}, player is in world {2}")]
     WrongWorld(crate::mod_entity::EntityId, u16, u8),
     #[error("entity update payload is malformed: {0}")]
@@ -66,11 +67,18 @@ impl OnUpdate_EntityUpdate for Server {
             .mod_entities
             .get(request.id)
             .ok_or(EntityUpdateError::UnknownEntity(request.id))?;
-        if stored.owner != bind {
-            return Err(EntityUpdateError::NotOwner(request.id, stored.owner, bind).into());
-        }
+        let stored_role = game.authority.role_from_state(&stored.state).to_owned();
+        let new_role = game.authority.role_from_state(&request.state).to_owned();
+        let owner = stored.owner;
         if stored.world != u16::from(world) {
             return Err(EntityUpdateError::WrongWorld(request.id, stored.world, world).into());
+        }
+        // Check both the stored and the incoming role: a client must not be
+        // able to escape a host-only policy by rewriting the role field.
+        for role in [&stored_role, &new_role] {
+            if !game.authorize_entity(client_id, bind, EntityOperation::Update, role, owner) {
+                return Err(EntityUpdateError::NotAuthoritative(client_id, role.clone()).into());
+            }
         }
 
         game.mod_entities.update(
