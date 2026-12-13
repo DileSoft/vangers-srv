@@ -229,6 +229,34 @@ fn two_clients_relay_nine_snake_checkpoints_and_progress() {
     drain(&mut rx_a);
     drain(&mut rx_b);
 
+    // A rejected create must not consume the client sequence: the same
+    // (owner, client_seq) retry with valid state must succeed.
+    let invalid = codec::EntityCreateRequest {
+        client_seq: 1,
+        type_symbol: symbol,
+        type_version: 2,
+        world: 3,
+        x: 0,
+        y: 0,
+        radius: 16,
+        state: vec![int_field("checkpoint_index", 0), int_field("next", 1)],
+    };
+    srv.on_update(
+        1,
+        Packet::new(Action::ENTITY_CREATE, &codec::serialize_create(&invalid)),
+    );
+    assert_eq!(
+        srv.games
+            .get_game_by_id(game_id)
+            .unwrap()
+            .mod_entities
+            .len(),
+        0,
+        "invalid create is rejected"
+    );
+    drain(&mut rx_a);
+    drain(&mut rx_b);
+
     // Snake order: 0->1->2->5->4->3->6->7->8.
     let order = [0i64, 1, 2, 5, 4, 3, 6, 7, 8];
     let next = [1i64, 2, 5, 4, 3, 6, 7, 8, -1];
