@@ -16,6 +16,11 @@ pub const MAX_SCHEMA_FIELDS: usize = 64;
 pub const MAX_TYPE_NAME_LEN: usize = 96;
 pub const MAX_FIELD_NAME_LEN: usize = 96;
 pub const MAX_FIELD_TEXT_LEN: usize = 256;
+// The relay keeps a bounded diagnostic/replay window. Older events are folded
+// into a compact base snapshot so the live entity set and id allocation stay
+// reconstructible without unbounded memory growth.
+pub const MAX_RETAINED_EVENTS: usize = 4096;
+const COMPACT_RETAIN_EVENTS: usize = MAX_RETAINED_EVENTS / 2;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -401,6 +406,8 @@ pub struct EntityStore {
     events: Vec<EntityEvent>,
     next_event_seq: u64,
     event_hash: u64,
+    retained_base: Option<Box<EntityStore>>,
+    dropped_events: u64,
 }
 
 impl Default for EntityStore {
@@ -414,6 +421,8 @@ impl Default for EntityStore {
             events: Vec::new(),
             next_event_seq: 0,
             event_hash: FNV_OFFSET,
+            retained_base: None,
+            dropped_events: 0,
         }
     }
 }
@@ -634,8 +643,20 @@ impl EntityStore {
         &self.events
     }
 
+    pub fn retained_event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn dropped_event_count(&self) -> u64 {
+        self.dropped_events
+    }
+
     pub fn event_hash(&self) -> u64 {
         self.event_hash
+    }
+
+    pub fn next_event_seq(&self) -> u64 {
+        self.next_event_seq
     }
 
     /// Hash a whole event stream without mutating a store. Useful for replay
@@ -648,39 +669,57 @@ impl EntityStore {
         hash
     }
 
-    /// Rebuilds a store from its deterministic event log. Generations include
-    /// deleted records so subsequent id allocation matches the original.
+    /// Rebuilds a store from a complete event log. Generations include deleted
+    /// records so subsequent id allocation matches the original.
     pub fn replay(events: &[EntityEvent]) -> Self {
         let mut store = Self::default();
         for event in events {
-            match event.kind {
-                EntityEventKind::Create | EntityEventKind::Update => {
-                    store.entities.insert(event.entity.id, event.entity.clone());
-                }
-                EntityEventKind::Delete => {
-                    store.entities.remove(&event.entity.id);
-                }
-            }
-            let generation = store.generations.entry(event.entity.id.index).or_insert(1);
-            *generation = (*generation).max(event.entity.id.generation);
+            store.apply_event(event);
+            store.next_index = store
+                .next_index
+                .max(event.entity.id.index.saturating_add(1));
         }
         store.rebuild_indices();
-        // Keep the original high-water mark even when the newest entity was
-        // deleted; future id allocation then follows the same path.
-        store.next_index = events
-            .iter()
-            .map(|event| event.entity.id.index)
-            .max()
-            .map(|index| index + 1)
-            .unwrap_or(0);
-        store.free_indices = (0..store.next_index)
-            .filter(|index| !store.entities.keys().any(|id| id.index == *index))
-            .collect();
-        store.free_indices.sort_unstable();
         store.events = events.to_vec();
         store.next_event_seq = events.last().map(|event| event.seq).unwrap_or(0);
         store.event_hash = Self::hash_events(events);
         store
+    }
+
+    /// Rebuilds the live store from the compact base plus the retained event
+    /// window. The rolling hash still covers the dropped prefix.
+    pub fn replay_retained(&self) -> Self {
+        let mut store = self
+            .retained_base
+            .as_ref()
+            .map(|base| (**base).clone())
+            .unwrap_or_default();
+        for event in &self.events {
+            store.apply_event(event);
+            store.next_index = store
+                .next_index
+                .max(event.entity.id.index.saturating_add(1));
+            hash_event(&mut store.event_hash, event);
+            store.next_event_seq = event.seq;
+        }
+        store.rebuild_indices();
+        store.events = self.events.clone();
+        store.dropped_events = self.dropped_events;
+        store.retained_base = None;
+        store
+    }
+
+    fn apply_event(&mut self, event: &EntityEvent) {
+        match event.kind {
+            EntityEventKind::Create | EntityEventKind::Update => {
+                self.entities.insert(event.entity.id, event.entity.clone());
+            }
+            EntityEventKind::Delete => {
+                self.entities.remove(&event.entity.id);
+            }
+        }
+        let generation = self.generations.entry(event.entity.id.index).or_insert(1);
+        *generation = (*generation).max(event.entity.id.generation);
     }
 
     fn append_event(&mut self, kind: EntityEventKind, entity: ModEntity) {
@@ -692,11 +731,35 @@ impl EntityStore {
         };
         hash_event(&mut self.event_hash, &event);
         self.events.push(event);
+        if self.events.len() > MAX_RETAINED_EVENTS {
+            self.compact_events();
+        }
+    }
+
+    /// Folds the oldest events into the compact base and keeps a recent window.
+    /// Compaction runs in batches so replay index rebuilding stays amortized.
+    fn compact_events(&mut self) {
+        let retain = COMPACT_RETAIN_EVENTS.min(MAX_RETAINED_EVENTS);
+        let drop_count = self.events.len().saturating_sub(retain);
+        if drop_count == 0 {
+            return;
+        }
+        let mut base = self.retained_base.take().unwrap_or_default();
+        base.events.clear();
+        base.retained_base = None;
+        for event in &self.events[..drop_count] {
+            base.apply_event(event);
+            base.next_index = base.next_index.max(event.entity.id.index.saturating_add(1));
+            hash_event(&mut base.event_hash, event);
+            base.next_event_seq = event.seq;
+        }
+        base.rebuild_indices();
+        self.dropped_events = self.dropped_events.saturating_add(drop_count as u64);
+        self.retained_base = Some(base);
+        self.events.drain(..drop_count);
     }
 
     fn rebuild_indices(&mut self) {
-        let max_index = self.entities.keys().map(|id| id.index).max();
-        self.next_index = max_index.map(|index| index + 1).unwrap_or(0);
         self.free_indices = (0..self.next_index)
             .filter(|index| !self.entities.keys().any(|id| id.index == *index))
             .collect();
@@ -1607,5 +1670,73 @@ mod tests {
         let mut events = store.event_log().to_vec();
         events[0].entity.x += 1;
         assert_ne!(EntityStore::hash_events(&events), store.event_hash());
+    }
+
+    #[test]
+    fn bounded_event_log_replays_from_the_retained_window() {
+        let registry = types();
+        let mut store = EntityStore::default();
+        let id = store
+            .create(&registry, 1, 1, 1, 3, 10, 20, 4, state(0))
+            .unwrap();
+        let mut revision = 1;
+        for i in 0..(MAX_RETAINED_EVENTS + 32) {
+            revision = store
+                .update(
+                    &registry,
+                    id,
+                    revision,
+                    i as i32,
+                    20,
+                    4,
+                    state((i % 100) as i64),
+                )
+                .unwrap();
+        }
+
+        assert!(store.retained_event_count() <= MAX_RETAINED_EVENTS);
+        assert!(store.dropped_event_count() > 0);
+        assert_eq!(
+            store.retained_event_count() as u64 + store.dropped_event_count(),
+            (MAX_RETAINED_EVENTS + 33) as u64
+        );
+
+        let replayed = store.replay_retained();
+        assert_eq!(replayed.event_hash(), store.event_hash());
+        assert_eq!(replayed.len(), store.len());
+        assert_eq!(replayed.get(id), store.get(id));
+        assert_eq!(replayed.event_log(), store.event_log());
+        assert_eq!(replayed.dropped_event_count(), store.dropped_event_count());
+        assert_eq!(
+            replayed.next_event_seq(),
+            store.next_event_seq(),
+            "retained replay keeps the event sequence"
+        );
+    }
+
+    #[test]
+    fn bounded_event_log_preserves_id_generation_after_delete() {
+        let registry = types();
+        let mut store = EntityStore::default();
+        let mut id = store
+            .create(&registry, 1, 1, 1, 3, 10, 20, 4, state(0))
+            .unwrap();
+        for i in 0..(MAX_RETAINED_EVENTS / 2 + 8) {
+            store.delete(id).unwrap();
+            id = store
+                .create(&registry, 1, 1, 1, 3, i as i32, 20, 4, state(0))
+                .unwrap();
+        }
+        assert!(store.dropped_event_count() > 0);
+
+        let mut replayed = store.replay_retained();
+        let live_next = store
+            .create(&registry, 1, 1, 1, 3, 99, 20, 4, state(0))
+            .unwrap();
+        let replay_next = replayed
+            .create(&registry, 1, 1, 1, 3, 99, 20, 4, state(0))
+            .unwrap();
+        assert_eq!(replay_next, live_next);
+        assert_eq!(replayed.get(replay_next), store.get(live_next));
     }
 }
