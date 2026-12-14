@@ -303,7 +303,7 @@ impl Server {
             }
         };
 
-        let client_ids = if entity.visibility() == Visibility::World {
+        let client_ids = if entity.visible_to == Visibility::SameWorld {
             client_ids_in_world(game, world_id, Some(client_id), include_sender)
         } else {
             game.players

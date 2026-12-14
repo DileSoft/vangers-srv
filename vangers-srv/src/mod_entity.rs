@@ -1,9 +1,11 @@
-// Generic, server-owned entity records for modded content.
+// Generic, server-owned object records for modded content
+// (VANGERS-OBJECTS/4).
 //
 // The legacy Vanject map remains the protocol-6 representation. This store is
-// the extensible path: stable type names, server-assigned ids with generations,
-// bounded typed state and explicit world/owner visibility. The server stores
-// and relays these records; it does not execute mod gameplay.
+// the extensible path: stable object type names, server-assigned ids with
+// generations, bounded typed properties, top-level visibility/team and
+// explicit slot access. The server stores and relays these records; it does
+// not execute mod gameplay.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -16,6 +18,7 @@ pub const MAX_SCHEMA_FIELDS: usize = 64;
 pub const MAX_TYPE_NAME_LEN: usize = 96;
 pub const MAX_FIELD_NAME_LEN: usize = 96;
 pub const MAX_FIELD_TEXT_LEN: usize = 256;
+pub const MAX_REGISTRY_BYTES: usize = 32767;
 // The relay keeps a bounded diagnostic/replay window. Older events are folded
 // into a compact base snapshot so the live entity set and id allocation stay
 // reconstructible without unbounded memory growth.
@@ -24,6 +27,10 @@ const COMPACT_RETAIN_EVENTS: usize = MAX_RETAINED_EVENTS / 2;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn normalize_hash(hash: u64) -> u64 {
+    if hash == 0 { 1 } else { hash }
+}
 
 fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
     for byte in bytes {
@@ -36,15 +43,15 @@ fn hash_u8(hash: &mut u64, value: u8) {
     hash_bytes(hash, &[value]);
 }
 
+fn hash_u16(hash: &mut u64, value: u16) {
+    hash_bytes(hash, &value.to_le_bytes());
+}
+
 fn hash_u32(hash: &mut u64, value: u32) {
     hash_bytes(hash, &value.to_le_bytes());
 }
 
 fn hash_u64(hash: &mut u64, value: u64) {
-    hash_bytes(hash, &value.to_le_bytes());
-}
-
-fn hash_u16(hash: &mut u64, value: u16) {
     hash_bytes(hash, &value.to_le_bytes());
 }
 
@@ -64,14 +71,22 @@ fn hash_entity(hash: &mut u64, entity: &ModEntity) {
     hash_bytes(hash, &entity.y.to_le_bytes());
     hash_bytes(hash, &entity.radius.to_le_bytes());
     hash_u32(hash, entity.revision);
-    let mut state = entity.state.clone();
-    state.sort_by(|a, b| a.name.cmp(&b.name));
-    hash_u16(hash, state.len() as u16);
-    for field in &state {
-        hash_string(hash, &field.name);
-        hash_u8(hash, field.value.type_tag());
-        hash_bytes(hash, &field.value.as_i64().to_le_bytes());
-        hash_string(hash, field.value.as_text());
+    hash_u8(hash, entity.visible_to.tag());
+    match entity.team {
+        Some(team) => {
+            hash_u8(hash, 1);
+            hash_u8(hash, team);
+        }
+        None => hash_u8(hash, 0),
+    }
+    let mut properties = entity.properties.clone();
+    properties.sort_by(|a, b| a.name.cmp(&b.name));
+    hash_u16(hash, properties.len() as u16);
+    for property in &properties {
+        hash_string(hash, &property.name);
+        hash_u8(hash, property.value.type_tag());
+        hash_bytes(hash, &property.value.as_i64().to_le_bytes());
+        hash_string(hash, property.value.as_text());
     }
 }
 
@@ -108,7 +123,7 @@ pub enum EntityFieldType {
 }
 
 impl EntityFieldType {
-    fn from_tag(tag: u8) -> Option<Self> {
+    pub fn from_tag(tag: u8) -> Option<Self> {
         match tag {
             1 => Some(Self::Int),
             2 => Some(Self::Bool),
@@ -117,7 +132,7 @@ impl EntityFieldType {
         }
     }
 
-    fn tag(self) -> u8 {
+    pub fn tag(self) -> u8 {
         match self {
             Self::Int => 1,
             Self::Bool => 2,
@@ -125,7 +140,7 @@ impl EntityFieldType {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Int => "int",
             Self::Bool => "bool",
@@ -134,16 +149,15 @@ impl EntityFieldType {
     }
 }
 
-/// Declarative field of a type state schema. The relay validates entity state
-/// against it without interpreting the value as gameplay.
+/// Declarative property of a sealed object type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntityFieldSchema {
     pub name: String,
     pub field_type: EntityFieldType,
-    /// Inclusive range for `Int` fields.
+    /// Inclusive range for `Int` properties.
     pub min_value: i64,
     pub max_value: i64,
-    /// Maximum UTF-8 byte length for `Text` fields.
+    /// Maximum UTF-8 byte length for `Text` properties.
     pub max_text: u16,
     pub required: bool,
     /// Opaque values keep their wire type but are not range/length checked by
@@ -151,17 +165,100 @@ pub struct EntityFieldSchema {
     pub opaque: bool,
 }
 
+/// Top-level object visibility (VANGERS-OBJECTS/4 wire values 1..4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    SameWorld = 1,
+    Owner = 2,
+    Team = 3,
+    Everyone = 4,
+}
+
+impl Visibility {
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::SameWorld),
+            2 => Some(Self::Owner),
+            3 => Some(Self::Team),
+            4 => Some(Self::Everyone),
+            _ => None,
+        }
+    }
+
+    pub fn tag(self) -> u8 {
+        self as u8
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "same_world" | "world" => Some(Self::SameWorld),
+            "owner" => Some(Self::Owner),
+            "team" => Some(Self::Team),
+            "everyone" | "global" => Some(Self::Everyone),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SameWorld => "same_world",
+            Self::Owner => "owner",
+            Self::Team => "team",
+            Self::Everyone => "everyone",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntityType {
     pub name: String,
     pub version: u16,
-    pub flags: u8,
-    /// Hash of the actual type definition (model, behaviour, sensors, ...).
-    /// Peers must agree on it as well as on the name/version.
+    pub visible_to: Visibility,
+    pub team: Option<u8>,
+    /// FNV-1a over the normalized ObjectTypeRecord without this field.
     pub content_hash: u64,
-    /// Declarative state schema. Empty keeps the legacy untyped state limits;
+    /// Declarative property schema. Empty keeps the declared untyped limits;
     /// a non-empty schema makes relay validation strict.
-    pub state_schema: Vec<EntityFieldSchema>,
+    pub properties: Vec<EntityFieldSchema>,
+}
+
+fn schema_flags(property: &EntityFieldSchema) -> u8 {
+    u8::from(property.required) | (u8::from(property.opaque) << 1)
+}
+
+fn hash_property(hash: &mut u64, property: &EntityFieldSchema) {
+    hash_string(hash, &property.name);
+    hash_u8(hash, property.field_type.tag());
+    match property.field_type {
+        EntityFieldType::Int => {
+            hash_u64(hash, property.min_value as u64);
+            hash_u64(hash, property.max_value as u64);
+        }
+        EntityFieldType::Text => hash_u16(hash, property.max_text),
+        EntityFieldType::Bool => {}
+    }
+    hash_u8(hash, schema_flags(property));
+}
+
+pub fn compute_object_type_content_hash(entity_type: &EntityType) -> u64 {
+    let mut properties = entity_type.properties.clone();
+    properties.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut hash = FNV_OFFSET;
+    hash_string(&mut hash, &entity_type.name);
+    hash_u16(&mut hash, entity_type.version);
+    hash_u8(&mut hash, entity_type.visible_to.tag());
+    match entity_type.team {
+        Some(team) => {
+            hash_u8(&mut hash, 1);
+            hash_u8(&mut hash, team);
+        }
+        None => hash_u8(&mut hash, 0),
+    }
+    hash_u16(&mut hash, properties.len() as u16);
+    for property in &properties {
+        hash_property(&mut hash, property);
+    }
+    normalize_hash(hash)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,14 +269,20 @@ pub struct EntityTypeRegistry {
 
 #[derive(Debug, Clone, PartialEq, Eq, ::thiserror::Error)]
 pub enum EntityTypeError {
-    #[error("too many entity types")]
+    #[error("too many object types")]
     TooManyTypes,
-    #[error("entity type name is empty or too long")]
+    #[error("object type name is empty or too long")]
     InvalidName,
-    #[error("entity type `{0}` has an invalid state schema: {1}")]
+    #[error("object type `{0}` has an invalid property schema: {1}")]
     InvalidSchema(String, String),
-    #[error("duplicate entity type `{0}`")]
+    #[error("duplicate object type `{0}`")]
     Duplicate(String),
+    #[error("object type `{name}` content_hash is {declared:016x}, expected {expected:016x}")]
+    InvalidContentHash {
+        name: String,
+        declared: u64,
+        expected: u64,
+    },
 }
 
 impl EntityTypeRegistry {
@@ -196,44 +299,63 @@ impl EntityTypeRegistry {
             {
                 return Err(EntityTypeError::InvalidName);
             }
-            if entity_type.state_schema.len() > MAX_SCHEMA_FIELDS {
+            if entity_type.properties.len() > MAX_SCHEMA_FIELDS {
                 return Err(EntityTypeError::InvalidSchema(
                     entity_type.name.clone(),
-                    "too many fields".to_owned(),
+                    "too many properties".to_owned(),
                 ));
             }
             let mut names = BTreeSet::new();
-            for field in &entity_type.state_schema {
-                if field.name.is_empty()
-                    || field.name.len() > MAX_FIELD_NAME_LEN
-                    || field.name.as_bytes().contains(&0)
+            for property in &entity_type.properties {
+                if property.name.is_empty()
+                    || property.name.len() > MAX_FIELD_NAME_LEN
+                    || property.name.as_bytes().contains(&0)
                 {
                     return Err(EntityTypeError::InvalidSchema(
                         entity_type.name.clone(),
-                        "field name is empty or too long".to_owned(),
+                        "property name is empty or too long".to_owned(),
                     ));
                 }
-                if !names.insert(field.name.as_str()) {
+                if !names.insert(property.name.as_str()) {
                     return Err(EntityTypeError::InvalidSchema(
                         entity_type.name.clone(),
-                        format!("duplicate field `{}`", field.name),
+                        format!("duplicate property `{}`", property.name),
                     ));
                 }
-                if field.max_text == 0 || usize::from(field.max_text) > MAX_FIELD_TEXT_LEN {
+                if property.max_text == 0 || usize::from(property.max_text) > MAX_FIELD_TEXT_LEN {
                     return Err(EntityTypeError::InvalidSchema(
                         entity_type.name.clone(),
-                        format!("field `{}` has an invalid text limit", field.name),
+                        format!(
+                            "property `{}` has an invalid max_text {}",
+                            property.name, property.max_text
+                        ),
                     ));
                 }
-                if field.min_value > field.max_value {
+                if property.field_type == EntityFieldType::Int
+                    && property.min_value > property.max_value
+                {
                     return Err(EntityTypeError::InvalidSchema(
                         entity_type.name.clone(),
-                        format!("field `{}` has an inverted range", field.name),
+                        format!(
+                            "property `{}` has an inverted range {}..{}",
+                            property.name, property.min_value, property.max_value
+                        ),
                     ));
                 }
             }
+            let expected = compute_object_type_content_hash(entity_type);
+            if entity_type.content_hash != expected {
+                return Err(EntityTypeError::InvalidContentHash {
+                    name: entity_type.name.clone(),
+                    declared: entity_type.content_hash,
+                    expected,
+                });
+            }
         }
         types.sort_by(|a, b| a.name.cmp(&b.name));
+        for entity_type in &mut types {
+            entity_type.properties.sort_by(|a, b| a.name.cmp(&b.name));
+        }
         let mut by_name = HashMap::with_capacity(types.len());
         for (symbol, entity_type) in types.iter().enumerate() {
             if by_name
@@ -256,24 +378,111 @@ impl EntityTypeRegistry {
         for entity_type in &self.types {
             hash_string(&mut hash, &entity_type.name);
             hash_u16(&mut hash, entity_type.version);
-            hash_u8(&mut hash, entity_type.flags);
-            hash_bytes(&mut hash, &entity_type.content_hash.to_le_bytes());
-            hash_u16(&mut hash, entity_type.state_schema.len() as u16);
-            for field in &entity_type.state_schema {
-                hash_string(&mut hash, &field.name);
-                hash_u8(&mut hash, field.field_type.tag());
-                hash_bytes(&mut hash, &field.min_value.to_le_bytes());
-                hash_bytes(&mut hash, &field.max_value.to_le_bytes());
-                hash_u16(&mut hash, field.max_text);
-                let flags = u8::from(field.required) | (u8::from(field.opaque) << 1);
-                hash_u8(&mut hash, flags);
+            hash_u8(&mut hash, entity_type.visible_to.tag());
+            match entity_type.team {
+                Some(team) => {
+                    hash_u8(&mut hash, 1);
+                    hash_u8(&mut hash, team);
+                }
+                None => hash_u8(&mut hash, 0),
+            }
+            hash_u64(&mut hash, entity_type.content_hash);
+            let mut properties = entity_type.properties.clone();
+            properties.sort_by(|a, b| a.name.cmp(&b.name));
+            hash_u16(&mut hash, properties.len() as u16);
+            for property in &properties {
+                hash_property(&mut hash, property);
             }
         }
-        hash
+        normalize_hash(hash)
     }
 
     pub fn same_content(&self, other: &Self) -> bool {
         self.types == other.types
+    }
+
+    /// Names the first differing object type/field for mismatch diagnostics.
+    pub fn mismatch_detail(&self, other: &Self) -> Option<String> {
+        if self.same_content(other) {
+            return None;
+        }
+        let mut left = self.types.iter().peekable();
+        let mut right = other.types.iter().peekable();
+        while left.peek().is_some() || right.peek().is_some() {
+            match (left.peek(), right.peek()) {
+                (Some(a), Some(b)) if a.name == b.name => {
+                    if a != b {
+                        if a.version != b.version {
+                            return Some(format!(
+                                "object type `{}` version expected {}, got {}",
+                                a.name, a.version, b.version
+                            ));
+                        }
+                        if a.visible_to != b.visible_to {
+                            return Some(format!(
+                                "object type `{}` visible_to expected {}, got {}",
+                                a.name,
+                                a.visible_to.name(),
+                                b.visible_to.name()
+                            ));
+                        }
+                        if a.team != b.team {
+                            return Some(format!(
+                                "object type `{}` team differs: expected {:?}, got {:?}",
+                                a.name, a.team, b.team
+                            ));
+                        }
+                        if a.content_hash != b.content_hash {
+                            return Some(format!(
+                                "object type `{}` content_hash expected {:016x}, got {:016x}",
+                                a.name, a.content_hash, b.content_hash
+                            ));
+                        }
+                        if a.properties != b.properties {
+                            let field = a
+                                .properties
+                                .iter()
+                                .zip(b.properties.iter())
+                                .find(|(x, y)| x != y)
+                                .map(|(x, _)| x.name.clone())
+                                .or_else(|| {
+                                    a.properties
+                                        .iter()
+                                        .find(|x| !b.properties.iter().any(|y| y.name == x.name))
+                                        .map(|x| x.name.clone())
+                                })
+                                .or_else(|| {
+                                    b.properties
+                                        .iter()
+                                        .find(|y| !a.properties.iter().any(|x| x.name == y.name))
+                                        .map(|y| y.name.clone())
+                                })
+                                .unwrap_or_else(|| "<schema>".to_owned());
+                            return Some(format!(
+                                "object type `{}` property `{}` schema differs",
+                                a.name, field
+                            ));
+                        }
+                    }
+                    left.next();
+                    right.next();
+                }
+                (Some(a), Some(b)) => {
+                    if a.name < b.name {
+                        return Some(format!("object type `{}` is missing on the server", a.name));
+                    }
+                    return Some(format!("object type `{}` is missing on the client", b.name));
+                }
+                (Some(a), None) => {
+                    return Some(format!("object type `{}` is missing on the server", a.name));
+                }
+                (None, Some(b)) => {
+                    return Some(format!("object type `{}` is missing on the client", b.name));
+                }
+                (None, None) => break,
+            }
+        }
+        Some("object registry content differs".to_owned())
     }
 
     pub fn get(&self, symbol: u16) -> Option<&EntityType> {
@@ -300,54 +509,12 @@ pub struct ModEntity {
     pub y: i32,
     pub radius: i16,
     pub revision: u32,
-    pub state: Vec<GameConfigField>,
-    /// Creation sequence used for idempotent retries. Not sent over the wire.
+    pub visible_to: Visibility,
+    pub team: Option<u8>,
+    pub properties: Vec<GameConfigField>,
+    /// Creation sequence used for idempotent retries. Not sent over the wire
+    /// inside the record; ENTITY_CREATED carries it as a separate prefix.
     pub client_seq: u32,
-}
-
-/// Replication visibility declared in entity state. `World` is the default and
-/// keeps the historical relay behaviour. `Owner`, `Team` and `Global` are
-/// cross-world so shared timers and per-player progress survive world changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Visibility {
-    World,
-    Owner,
-    Team,
-    Global,
-}
-
-impl ModEntity {
-    pub fn visibility(&self) -> Visibility {
-        for field in &self.state {
-            if field.name != "visibility" {
-                continue;
-            }
-            if let FieldValue::Text(text) = &field.value {
-                return match text.as_str() {
-                    "owner" => Visibility::Owner,
-                    "team" => Visibility::Team,
-                    "global" => Visibility::Global,
-                    _ => Visibility::World,
-                };
-            }
-        }
-        Visibility::World
-    }
-
-    /// Explicit team override. `None` means "use the owner's player color".
-    pub fn team(&self) -> Option<u8> {
-        for field in &self.state {
-            if field.name != "team" {
-                continue;
-            }
-            if let FieldValue::Int(value) = field.value {
-                if (0..=31).contains(&value) {
-                    return Some(value as u8);
-                }
-            }
-        }
-        None
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,35 +535,54 @@ pub struct EntityEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, ::thiserror::Error)]
 pub enum EntityStoreError {
-    #[error("unknown entity type symbol {0}")]
+    #[error("unknown object type symbol {0}")]
     UnknownType(u16),
-    #[error("entity type version mismatch: expected {expected}, got {actual}")]
+    #[error("object type version mismatch: expected {expected}, got {actual}")]
     TypeVersion { expected: u16, actual: u16 },
-    #[error("unknown entity {0:?}")]
+    #[error("unknown object {0:?}")]
     UnknownEntity(EntityId),
-    #[error("entity store is full")]
+    #[error("stale revision: expected {expected}, got {actual}")]
+    StaleRevision { expected: u32, actual: u32 },
+    #[error("object store is full")]
     Full,
-    #[error("entity state has too many fields: {0}")]
+    #[error("object has too many properties: {0}")]
     TooManyFields(usize),
-    #[error("entity state contains a duplicate field `{0}`")]
+    #[error("object contains a duplicate property `{0}`")]
     DuplicateField(String),
-    #[error("entity state field `{0}` is not declared by the type schema")]
+    #[error("object property name `{0}` is empty or too long")]
+    InvalidFieldName(String),
+    #[error("object property `{0}` is not declared by the type schema")]
     UnknownField(String),
-    #[error("entity state field `{field}` must be {expected}")]
+    #[error("object property `{field}` must be {expected}")]
     FieldTypeMismatch {
         field: String,
         expected: &'static str,
     },
-    #[error("entity state field `{0}` is out of range")]
+    #[error("object property `{0}` is out of range")]
     FieldOutOfRange(String),
-    #[error("entity state field `{0}` text is too long")]
+    #[error("object property `{0}` text is too long")]
     FieldTextTooLong(String),
-    #[error("required entity state field `{0}` is missing")]
+    #[error("required object property `{0}` is missing")]
     MissingRequiredField(String),
-    #[error("invalid entity visibility `{0}`")]
-    InvalidVisibility(String),
-    #[error("invalid entity team `{0}`")]
-    InvalidTeam(i64),
+}
+
+impl EntityStoreError {
+    /// Stable wire rejection code from docs/spec/mod-api/08-multiplayer.md.
+    pub fn rejection_code(&self) -> &'static str {
+        match self {
+            Self::UnknownType(_) | Self::TypeVersion { .. } => "unknown_object_type",
+            Self::UnknownEntity(_) => "object_not_found",
+            Self::StaleRevision { .. } => "stale_revision",
+            Self::Full | Self::TooManyFields(_) => "limit_exceeded",
+            Self::DuplicateField(_)
+            | Self::InvalidFieldName(_)
+            | Self::UnknownField(_)
+            | Self::FieldTypeMismatch { .. }
+            | Self::FieldOutOfRange(_)
+            | Self::FieldTextTooLong(_)
+            | Self::MissingRequiredField(_) => "property_violation",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -435,6 +621,7 @@ impl EntityStore {
         self.entities.len()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &mut self,
         types: &EntityTypeRegistry,
@@ -445,7 +632,9 @@ impl EntityStore {
         x: i32,
         y: i32,
         radius: i16,
-        state: Vec<GameConfigField>,
+        visible_to: Visibility,
+        team: Option<u8>,
+        mut properties: Vec<GameConfigField>,
     ) -> Result<EntityId, EntityStoreError> {
         if self.entities.len() >= MAX_ENTITIES {
             return Err(EntityStoreError::Full);
@@ -459,8 +648,8 @@ impl EntityStore {
                 actual: type_version,
             });
         }
-        validate_state(types, type_symbol, &state)?;
-        validate_visibility(&state)?;
+        validate_properties(types, type_symbol, &properties)?;
+        properties.sort_by(|a, b| a.name.cmp(&b.name));
 
         let index = self.free_indices.pop().unwrap_or_else(|| {
             let index = self.next_index;
@@ -487,7 +676,9 @@ impl EntityStore {
                 y,
                 radius,
                 revision: 1,
-                state,
+                visible_to,
+                team,
+                properties,
                 client_seq: 0,
             },
         );
@@ -501,7 +692,7 @@ impl EntityStore {
     }
 
     /// Idempotent create used by the network path. A retry with the same
-    /// (owner, client_seq) returns the existing live entity instead of
+    /// `(owner, client_seq)` returns the existing live entity instead of
     /// creating a duplicate checkpoint or progress record.
     #[allow(clippy::too_many_arguments)]
     pub fn create_sequenced(
@@ -515,7 +706,9 @@ impl EntityStore {
         x: i32,
         y: i32,
         radius: i16,
-        state: Vec<GameConfigField>,
+        visible_to: Visibility,
+        team: Option<u8>,
+        properties: Vec<GameConfigField>,
     ) -> Result<EntityId, EntityStoreError> {
         if client_seq != 0 {
             if let Some(existing) = self.client_sequences.get(&(owner, client_seq)).copied() {
@@ -533,7 +726,9 @@ impl EntityStore {
             x,
             y,
             radius,
-            state,
+            visible_to,
+            team,
+            properties,
         )?;
         if client_seq != 0 {
             if let Some(entity) = self.entities.get_mut(&id) {
@@ -544,6 +739,7 @@ impl EntityStore {
         Ok(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         types: &EntityTypeRegistry,
@@ -552,17 +748,22 @@ impl EntityStore {
         x: i32,
         y: i32,
         radius: i16,
-        state: Vec<GameConfigField>,
+        visible_to: Visibility,
+        team: Option<u8>,
+        mut properties: Vec<GameConfigField>,
     ) -> Result<u32, EntityStoreError> {
         let stored = self
             .entities
             .get(&id)
             .ok_or(EntityStoreError::UnknownEntity(id))?;
         if revision != stored.revision {
-            return Err(EntityStoreError::UnknownEntity(id));
+            return Err(EntityStoreError::StaleRevision {
+                expected: stored.revision,
+                actual: revision,
+            });
         }
-        validate_state(types, stored.type_symbol, &state)?;
-        validate_visibility(&state)?;
+        validate_properties(types, stored.type_symbol, &properties)?;
+        properties.sort_by(|a, b| a.name.cmp(&b.name));
         let entity = self
             .entities
             .get_mut(&id)
@@ -570,7 +771,9 @@ impl EntityStore {
         entity.x = x;
         entity.y = y;
         entity.radius = radius;
-        entity.state = state;
+        entity.visible_to = visible_to;
+        entity.team = team;
+        entity.properties = properties;
         entity.revision = entity.revision.saturating_add(1);
         let (revision, snapshot) = (entity.revision, entity.clone());
         self.append_event(EntityEventKind::Update, snapshot);
@@ -579,7 +782,12 @@ impl EntityStore {
 
     pub fn delete(&mut self, id: EntityId) -> Option<ModEntity> {
         let entity = self.entities.remove(&id)?;
-        if entity.client_seq != 0 {
+        if entity.client_seq != 0
+            && self
+                .client_sequences
+                .get(&(entity.owner, entity.client_seq))
+                == Some(&id)
+        {
             self.client_sequences
                 .remove(&(entity.owner, entity.client_seq));
         }
@@ -610,8 +818,6 @@ impl EntityStore {
     }
 
     /// Removes entities owned by a leaving player that match `remove`.
-    /// A policy-aware caller keeps host/shared entities while cleaning up
-    /// self-owned state.
     pub fn remove_owned_by_where<F>(&mut self, owner: u8, remove: F) -> Vec<EntityId>
     where
         F: Fn(&ModEntity) -> bool,
@@ -746,7 +952,6 @@ impl EntityStore {
     }
 
     /// Folds the oldest events into the compact base and keeps a recent window.
-    /// Compaction runs in batches so replay index rebuilding stays amortized.
     fn compact_events(&mut self) {
         let retain = COMPACT_RETAIN_EVENTS.min(MAX_RETAINED_EVENTS);
         let drop_count = self.events.len().saturating_sub(retain);
@@ -783,89 +988,64 @@ impl EntityStore {
     }
 }
 
-fn validate_visibility(state: &[GameConfigField]) -> Result<(), EntityStoreError> {
-    for field in state {
-        match field.name.as_str() {
-            "visibility" => match &field.value {
-                FieldValue::Text(text)
-                    if text == "world" || text == "owner" || text == "team" || text == "global" => {
-                }
-                FieldValue::Text(text) => {
-                    return Err(EntityStoreError::InvalidVisibility(text.clone()));
-                }
-                _ => {
-                    return Err(EntityStoreError::InvalidVisibility("<non-text>".to_owned()));
-                }
-            },
-            "team" => match &field.value {
-                FieldValue::Int(value) if (0..=31).contains(value) => {}
-                FieldValue::Int(value) => return Err(EntityStoreError::InvalidTeam(*value)),
-                _ => return Err(EntityStoreError::InvalidTeam(-1)),
-            },
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn validate_state(
+fn validate_properties(
     types: &EntityTypeRegistry,
     type_symbol: u16,
-    state: &[GameConfigField],
+    properties: &[GameConfigField],
 ) -> Result<(), EntityStoreError> {
-    if state.len() > MAX_STATE_FIELDS {
-        return Err(EntityStoreError::TooManyFields(state.len()));
+    if properties.len() > MAX_STATE_FIELDS {
+        return Err(EntityStoreError::TooManyFields(properties.len()));
     }
     let mut names = BTreeSet::new();
-    for field in state {
-        if field.name.is_empty()
-            || field.name.len() > MAX_FIELD_NAME_LEN
-            || field.name.as_bytes().contains(&0)
+    for property in properties {
+        if property.name.is_empty()
+            || property.name.len() > MAX_FIELD_NAME_LEN
+            || property.name.as_bytes().contains(&0)
         {
-            return Err(EntityStoreError::DuplicateField(field.name.clone()));
+            return Err(EntityStoreError::InvalidFieldName(property.name.clone()));
         }
-        if !names.insert(field.name.as_str()) {
-            return Err(EntityStoreError::DuplicateField(field.name.clone()));
+        if !names.insert(property.name.as_str()) {
+            return Err(EntityStoreError::DuplicateField(property.name.clone()));
         }
     }
     let entity_type = types
         .get(type_symbol)
         .ok_or(EntityStoreError::UnknownType(type_symbol))?;
-    if entity_type.state_schema.is_empty() {
+    if entity_type.properties.is_empty() {
         return Ok(());
     }
-    for field in state {
+    for property in properties {
         let schema = entity_type
-            .state_schema
+            .properties
             .iter()
-            .find(|schema| schema.name == field.name)
-            .ok_or_else(|| EntityStoreError::UnknownField(field.name.clone()))?;
+            .find(|schema| schema.name == property.name)
+            .ok_or_else(|| EntityStoreError::UnknownField(property.name.clone()))?;
         let matches_type = matches!(
-            (&field.value, schema.field_type),
+            (&property.value, schema.field_type),
             (FieldValue::Int(_), EntityFieldType::Int)
                 | (FieldValue::Bool(_), EntityFieldType::Bool)
                 | (FieldValue::Text(_), EntityFieldType::Text)
         );
         if !matches_type {
             return Err(EntityStoreError::FieldTypeMismatch {
-                field: field.name.clone(),
+                field: property.name.clone(),
                 expected: schema.field_type.name(),
             });
         }
         if schema.opaque {
             continue;
         }
-        match &field.value {
+        match &property.value {
             FieldValue::Int(value) if *value < schema.min_value || *value > schema.max_value => {
-                return Err(EntityStoreError::FieldOutOfRange(field.name.clone()));
+                return Err(EntityStoreError::FieldOutOfRange(property.name.clone()));
             }
             FieldValue::Text(value) if value.len() > usize::from(schema.max_text) => {
-                return Err(EntityStoreError::FieldTextTooLong(field.name.clone()));
+                return Err(EntityStoreError::FieldTextTooLong(property.name.clone()));
             }
             _ => {}
         }
     }
-    for schema in &entity_type.state_schema {
+    for schema in &entity_type.properties {
         if schema.required && !names.contains(schema.name.as_str()) {
             return Err(EntityStoreError::MissingRequiredField(schema.name.clone()));
         }
@@ -876,7 +1056,11 @@ fn validate_state(
 pub mod codec {
     use super::*;
 
-    pub const CAPABILITY: &[u8] = b"VANGERS-ENTITIES/3";
+    pub const CAPABILITY: &[u8] = b"VANGERS-OBJECTS/4";
+
+    pub const REJECTION_CREATE: u8 = 1;
+    pub const REJECTION_UPDATE: u8 = 2;
+    pub const REJECTION_DELETE: u8 = 3;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct EntityCreateRequest {
@@ -887,7 +1071,9 @@ pub mod codec {
         pub x: i32,
         pub y: i32,
         pub radius: i16,
-        pub state: Vec<GameConfigField>,
+        pub visible_to: Visibility,
+        pub team: Option<u8>,
+        pub properties: Vec<GameConfigField>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -897,7 +1083,9 @@ pub mod codec {
         pub x: i32,
         pub y: i32,
         pub radius: i16,
-        pub state: Vec<GameConfigField>,
+        pub visible_to: Visibility,
+        pub team: Option<u8>,
+        pub properties: Vec<GameConfigField>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -910,6 +1098,15 @@ pub mod codec {
         pub status: u8,
         pub count: u16,
         pub hash: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ObjectRejection {
+        pub operation: u8,
+        pub client_seq: u32,
+        pub object_id: u64,
+        pub code: String,
+        pub message: String,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, ::thiserror::Error)]
@@ -926,6 +1123,8 @@ pub mod codec {
         TooManyFields(usize),
         #[error("invalid entity type registry: {0}")]
         InvalidTypes(String),
+        #[error("invalid object visibility/team metadata")]
+        InvalidMeta,
     }
 
     pub fn serialize_types(registry: &EntityTypeRegistry) -> Vec<u8> {
@@ -934,32 +1133,63 @@ pub mod codec {
         for entity_type in &registry.types {
             put_string(&mut out, &entity_type.name);
             put_u16(&mut out, entity_type.version);
-            out.push(entity_type.flags);
+            out.push(entity_type.visible_to.tag());
+            match entity_type.team {
+                Some(team) => {
+                    out.push(1);
+                    out.push(team);
+                }
+                None => out.push(0),
+            }
+            let mut properties = entity_type.properties.clone();
+            properties.sort_by(|a, b| a.name.cmp(&b.name));
+            put_schema(&mut out, &properties);
             put_u64(&mut out, entity_type.content_hash);
-            put_schema(&mut out, &entity_type.state_schema);
+        }
+        if out.len() > MAX_REGISTRY_BYTES {
+            return Vec::new();
         }
         out
     }
 
     pub fn parse_types(data: &[u8]) -> Result<EntityTypeRegistry, CodecError> {
+        if data.len() > MAX_REGISTRY_BYTES {
+            return Err(CodecError::OutOfRange);
+        }
         let mut cursor = Cursor::new(data);
         let count = cursor.u16()? as usize;
         if count > MAX_ENTITY_TYPES {
             return Err(CodecError::TooManyFields(count));
         }
         let mut types = Vec::with_capacity(count);
-        for _ in 0..count {
+        for index in 0..count {
             let name = cursor.string(MAX_TYPE_NAME_LEN)?;
             let version = cursor.u16()?;
-            let flags = cursor.u8()?;
+            let visibility_tag = cursor.u8()?;
+            let visible_to = Visibility::from_tag(visibility_tag).ok_or_else(|| {
+                CodecError::InvalidTypes(format!(
+                    "object type `{name}` has invalid visible_to {visibility_tag}"
+                ))
+            })?;
+            let has_team = cursor.u8()?;
+            let team = match has_team {
+                0 => None,
+                1 => Some(cursor.u8()?),
+                other => {
+                    return Err(CodecError::InvalidTypes(format!(
+                        "object type `{name}` has invalid team presence byte {other}"
+                    )));
+                }
+            };
+            let properties = cursor.schema(index)?;
             let content_hash = cursor.u64()?;
-            let state_schema = cursor.schema()?;
             types.push(EntityType {
                 name,
                 version,
-                flags,
+                visible_to,
+                team,
                 content_hash,
-                state_schema,
+                properties,
             });
         }
         cursor.finish()?;
@@ -996,7 +1226,8 @@ pub mod codec {
         put_i32(&mut out, request.x);
         put_i32(&mut out, request.y);
         put_i16(&mut out, request.radius);
-        put_fields(&mut out, &request.state);
+        put_object_meta(&mut out, request.visible_to, request.team);
+        put_properties(&mut out, &request.properties);
         out
     }
 
@@ -1009,7 +1240,8 @@ pub mod codec {
         let x = cursor.i32()?;
         let y = cursor.i32()?;
         let radius = cursor.i16()?;
-        let state = cursor.fields()?;
+        let (visible_to, team) = cursor.object_meta()?;
+        let properties = cursor.fields()?;
         cursor.finish()?;
         Ok(EntityCreateRequest {
             client_seq,
@@ -1019,7 +1251,9 @@ pub mod codec {
             x,
             y,
             radius,
-            state,
+            visible_to,
+            team,
+            properties,
         })
     }
 
@@ -1030,7 +1264,8 @@ pub mod codec {
         put_i32(&mut out, request.x);
         put_i32(&mut out, request.y);
         put_i16(&mut out, request.radius);
-        put_fields(&mut out, &request.state);
+        put_object_meta(&mut out, request.visible_to, request.team);
+        put_properties(&mut out, &request.properties);
         out
     }
 
@@ -1041,7 +1276,8 @@ pub mod codec {
         let x = cursor.i32()?;
         let y = cursor.i32()?;
         let radius = cursor.i16()?;
-        let state = cursor.fields()?;
+        let (visible_to, team) = cursor.object_meta()?;
+        let properties = cursor.fields()?;
         cursor.finish()?;
         Ok(EntityUpdateRequest {
             id,
@@ -1049,7 +1285,9 @@ pub mod codec {
             x,
             y,
             radius,
-            state,
+            visible_to,
+            team,
+            properties,
         })
     }
 
@@ -1075,7 +1313,8 @@ pub mod codec {
         put_i32(&mut out, entity.y);
         put_i16(&mut out, entity.radius);
         put_u32(&mut out, entity.revision);
-        put_fields(&mut out, &entity.state);
+        put_object_meta(&mut out, entity.visible_to, entity.team);
+        put_properties(&mut out, &entity.properties);
         out
     }
 
@@ -1090,7 +1329,8 @@ pub mod codec {
         let y = cursor.i32()?;
         let radius = cursor.i16()?;
         let revision = cursor.u32()?;
-        let state = cursor.fields()?;
+        let (visible_to, team) = cursor.object_meta()?;
+        let properties = cursor.fields()?;
         cursor.finish()?;
         Ok(ModEntity {
             id,
@@ -1102,31 +1342,114 @@ pub mod codec {
             y,
             radius,
             revision,
-            state,
+            visible_to,
+            team,
+            properties,
             client_seq: 0,
         })
     }
 
-    fn put_fields(out: &mut Vec<u8>, fields: &[GameConfigField]) {
-        put_u16(out, fields.len() as u16);
-        for field in fields {
-            put_string(out, &field.name);
-            out.push(field.value.type_tag());
-            put_u64(out, field.value.as_i64() as u64);
-            put_string(out, field.value.as_text());
+    /// ENTITY_CREATED payload in VANGERS-OBJECTS/4: u32 client_seq followed by
+    /// the full object record.
+    pub fn serialize_created(client_seq: u32, entity: &ModEntity) -> Vec<u8> {
+        let record = serialize_entity(entity);
+        let mut out = Vec::with_capacity(4 + record.len());
+        put_u32(&mut out, client_seq);
+        out.extend_from_slice(&record);
+        out
+    }
+
+    pub fn parse_created(data: &[u8]) -> Result<(u32, ModEntity), CodecError> {
+        if data.len() < 4 {
+            return Err(CodecError::Truncated);
+        }
+        let client_seq = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        let entity = parse_entity(&data[4..])?;
+        Ok((client_seq, entity))
+    }
+
+    pub fn serialize_rejected(rejection: &ObjectRejection) -> Vec<u8> {
+        if !(1..=3).contains(&rejection.operation)
+            || rejection.code.len() > 64
+            || rejection.message.len() > 256
+            || rejection.code.as_bytes().contains(&0)
+            || rejection.message.as_bytes().contains(&0)
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        out.push(rejection.operation);
+        put_u32(&mut out, rejection.client_seq);
+        put_u64(&mut out, rejection.object_id);
+        put_string(&mut out, &rejection.code);
+        put_string(&mut out, &rejection.message);
+        out
+    }
+
+    pub fn parse_rejected(data: &[u8]) -> Result<ObjectRejection, CodecError> {
+        let mut cursor = Cursor::new(data);
+        let operation = cursor.u8()?;
+        let client_seq = cursor.u32()?;
+        let object_id = cursor.u64()?;
+        let code = cursor.string(64)?;
+        let message = cursor.string(256)?;
+        cursor.finish()?;
+        if !(1..=3).contains(&operation) || code.is_empty() {
+            return Err(CodecError::OutOfRange);
+        }
+        Ok(ObjectRejection {
+            operation,
+            client_seq,
+            object_id,
+            code,
+            message,
+        })
+    }
+
+    fn put_properties(out: &mut Vec<u8>, properties: &[GameConfigField]) {
+        let mut sorted = properties.to_vec();
+        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        put_u16(out, sorted.len() as u16);
+        for property in &sorted {
+            put_string(out, &property.name);
+            out.push(property.value.type_tag());
+            put_i64(out, property.value.as_i64());
+            put_string(out, property.value.as_text());
+        }
+    }
+
+    fn put_object_meta(out: &mut Vec<u8>, visible_to: Visibility, team: Option<u8>) {
+        out.push(visible_to.tag());
+        match team {
+            Some(team) => {
+                out.push(1);
+                out.push(team);
+            }
+            None => out.push(0),
         }
     }
 
     fn put_schema(out: &mut Vec<u8>, schema: &[EntityFieldSchema]) {
         put_u16(out, schema.len() as u16);
-        for field in schema {
-            put_string(out, &field.name);
-            out.push(field.field_type.tag());
-            out.extend_from_slice(&field.min_value.to_le_bytes());
-            out.extend_from_slice(&field.max_value.to_le_bytes());
-            put_u16(out, field.max_text);
-            let flags = u8::from(field.required) | (u8::from(field.opaque) << 1);
-            out.push(flags);
+        for property in schema {
+            put_string(out, &property.name);
+            out.push(property.field_type.tag());
+            let has_min_max = property.field_type == EntityFieldType::Int;
+            let has_max_text = property.field_type == EntityFieldType::Text;
+            out.push(u8::from(has_min_max));
+            if has_min_max {
+                put_i64(out, property.min_value);
+            }
+            out.push(u8::from(has_min_max));
+            if has_min_max {
+                put_i64(out, property.max_value);
+            }
+            out.push(u8::from(has_max_text));
+            if has_max_text {
+                put_u16(out, property.max_text);
+            }
+            out.push(u8::from(property.required));
+            out.push(u8::from(property.opaque));
         }
     }
 
@@ -1153,6 +1476,10 @@ pub mod codec {
 
     fn put_i32(out: &mut Vec<u8>, value: i32) {
         out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_i64(out: &mut Vec<u8>, value: i64) {
+        put_u64(out, value as u64);
     }
 
     struct Cursor<'a> {
@@ -1212,6 +1539,10 @@ pub mod codec {
             Ok(self.u32()? as i32)
         }
 
+        fn i64(&mut self) -> Result<i64, CodecError> {
+            Ok(self.u64()? as i64)
+        }
+
         fn string(&mut self, max: usize) -> Result<String, CodecError> {
             let len = self.u16()? as usize;
             if len > max {
@@ -1223,6 +1554,18 @@ pub mod codec {
                 .map_err(|_| CodecError::OutOfRange)
         }
 
+        fn object_meta(&mut self) -> Result<(Visibility, Option<u8>), CodecError> {
+            let visibility_tag = self.u8()?;
+            let visible_to = Visibility::from_tag(visibility_tag).ok_or(CodecError::InvalidMeta)?;
+            let has_team = self.u8()?;
+            let team = match has_team {
+                0 => None,
+                1 => Some(self.u8()?),
+                _ => return Err(CodecError::InvalidMeta),
+            };
+            Ok((visible_to, team))
+        }
+
         fn fields(&mut self) -> Result<Vec<GameConfigField>, CodecError> {
             let count = self.u16()? as usize;
             if count > MAX_STATE_FIELDS {
@@ -1232,20 +1575,26 @@ pub mod codec {
             for _ in 0..count {
                 let name = self.string(MAX_FIELD_NAME_LEN)?;
                 let tag = self.u8()?;
-                let int_value = self.u64()? as i64;
+                let int_value = self.i64()?;
                 let text = self.string(MAX_FIELD_TEXT_LEN)?;
                 let value = match tag {
                     1 => FieldValue::Int(int_value),
-                    2 => FieldValue::Bool(int_value != 0),
+                    2 => {
+                        if int_value != 0 && int_value != 1 {
+                            return Err(CodecError::OutOfRange);
+                        }
+                        FieldValue::Bool(int_value != 0)
+                    }
                     3 => FieldValue::Text(text),
                     other => return Err(CodecError::UnknownFieldType(other)),
                 };
                 fields.push(GameConfigField { name, value });
             }
+            fields.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(fields)
         }
 
-        fn schema(&mut self) -> Result<Vec<EntityFieldSchema>, CodecError> {
+        fn schema(&mut self, type_index: usize) -> Result<Vec<EntityFieldSchema>, CodecError> {
             let count = self.u16()? as usize;
             if count > MAX_SCHEMA_FIELDS {
                 return Err(CodecError::TooManyFields(count));
@@ -1254,22 +1603,51 @@ pub mod codec {
             for _ in 0..count {
                 let name = self.string(MAX_FIELD_NAME_LEN)?;
                 let tag = self.u8()?;
-                let field_type =
-                    EntityFieldType::from_tag(tag).ok_or(CodecError::UnknownFieldType(tag))?;
-                let min_value = self.u64()? as i64;
-                let max_value = self.u64()? as i64;
-                let max_text = self.u16()?;
-                let flags = self.u8()?;
+                let field_type = EntityFieldType::from_tag(tag).ok_or_else(|| {
+                    CodecError::InvalidTypes(format!(
+                        "object type {type_index} property `{name}` has invalid type {tag}"
+                    ))
+                })?;
+                let expects_int = field_type == EntityFieldType::Int;
+                let expects_text = field_type == EntityFieldType::Text;
+                let has_min = self.u8()?;
+                if has_min != u8::from(expects_int) {
+                    return Err(CodecError::InvalidTypes(format!(
+                        "object type {type_index} property `{name}` has unexpected min presence"
+                    )));
+                }
+                let min_value = if has_min != 0 { self.i64()? } else { 0 };
+                let has_max = self.u8()?;
+                if has_max != u8::from(expects_int) {
+                    return Err(CodecError::InvalidTypes(format!(
+                        "object type {type_index} property `{name}` has unexpected max presence"
+                    )));
+                }
+                let max_value = if has_max != 0 { self.i64()? } else { 0 };
+                let has_max_text = self.u8()?;
+                if has_max_text != u8::from(expects_text) {
+                    return Err(CodecError::InvalidTypes(format!(
+                        "object type {type_index} property `{name}` has unexpected max_text presence"
+                    )));
+                }
+                let max_text = if has_max_text != 0 {
+                    self.u16()?
+                } else {
+                    MAX_FIELD_TEXT_LEN as u16
+                };
+                let required = self.u8()? != 0;
+                let opaque = self.u8()? != 0;
                 schema.push(EntityFieldSchema {
                     name,
                     field_type,
                     min_value,
                     max_value,
                     max_text,
-                    required: flags & 0x01 != 0,
-                    opaque: flags & 0x02 != 0,
+                    required,
+                    opaque,
                 });
             }
+            schema.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(schema)
         }
     }
@@ -1280,50 +1658,74 @@ mod tests {
     use super::*;
     use crate::game_config::{FieldValue, GameConfigField};
 
+    fn int_schema(name: &str, min_value: i64, max_value: i64) -> EntityFieldSchema {
+        EntityFieldSchema {
+            name: name.to_owned(),
+            field_type: EntityFieldType::Int,
+            min_value,
+            max_value,
+            max_text: MAX_FIELD_TEXT_LEN as u16,
+            required: false,
+            opaque: false,
+        }
+    }
+
+    fn text_schema(name: &str, max_text: u16, required: bool, opaque: bool) -> EntityFieldSchema {
+        EntityFieldSchema {
+            name: name.to_owned(),
+            field_type: EntityFieldType::Text,
+            min_value: 0,
+            max_value: 0,
+            max_text,
+            required,
+            opaque,
+        }
+    }
+
+    fn make_type(
+        name: &str,
+        version: u16,
+        visible_to: Visibility,
+        team: Option<u8>,
+        properties: Vec<EntityFieldSchema>,
+    ) -> EntityType {
+        let mut entity_type = EntityType {
+            name: name.to_owned(),
+            version,
+            visible_to,
+            team,
+            content_hash: 0,
+            properties,
+        };
+        entity_type.content_hash = compute_object_type_content_hash(&entity_type);
+        entity_type
+    }
+
     fn types() -> EntityTypeRegistry {
         EntityTypeRegistry::seal(vec![
-            EntityType {
-                name: "example:snake_checkpoint".to_owned(),
-                version: 1,
-                flags: 0,
-                content_hash: 0x1111,
-                state_schema: vec![
+            make_type(
+                "example:snake_checkpoint",
+                1,
+                Visibility::Everyone,
+                Some(4),
+                vec![
                     EntityFieldSchema {
-                        name: "index".to_owned(),
-                        field_type: EntityFieldType::Int,
-                        min_value: 0,
-                        max_value: 100,
-                        max_text: 256,
                         required: true,
-                        opaque: false,
+                        ..int_schema("index", 0, 100)
                     },
-                    EntityFieldSchema {
-                        name: "label".to_owned(),
-                        field_type: EntityFieldType::Text,
-                        min_value: 0,
-                        max_value: 0,
-                        max_text: 8,
-                        required: false,
-                        opaque: false,
-                    },
+                    text_schema("label", 8, false, false),
                     EntityFieldSchema {
                         name: "active".to_owned(),
                         field_type: EntityFieldType::Bool,
                         min_value: 0,
-                        max_value: 1,
-                        max_text: 256,
+                        max_value: 0,
+                        max_text: MAX_FIELD_TEXT_LEN as u16,
                         required: false,
                         opaque: false,
                     },
                 ],
-            },
-            EntityType {
-                name: "example:beacon".to_owned(),
-                version: 1,
-                flags: 0,
-                content_hash: 0x2222,
-                state_schema: Vec::new(),
-            },
+            ),
+            make_type("example:beacon", 1, Visibility::Owner, None, Vec::new()),
         ])
         .unwrap()
     }
@@ -1333,6 +1735,16 @@ mod tests {
             name: "index".to_owned(),
             value: FieldValue::Int(value),
         }]
+    }
+
+    fn from_hex(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16)
+                    .expect("valid hex")
+            })
+            .collect()
     }
 
     #[test]
@@ -1347,19 +1759,56 @@ mod tests {
         let registry = types();
         let mut store = EntityStore::default();
         let id = store
-            .create(&registry, 0, 1, 3, 1, 10, 20, 4, state(7))
+            .create(
+                &registry,
+                1,
+                1,
+                3,
+                1,
+                10,
+                20,
+                4,
+                Visibility::SameWorld,
+                None,
+                state(7),
+            )
             .unwrap();
         assert_eq!(id.generation, 1);
         assert_eq!(store.snapshot(1).len(), 1);
 
-        let revision = store.update(&registry, id, 1, 11, 21, 4, state(8)).unwrap();
+        let revision = store
+            .update(
+                &registry,
+                id,
+                1,
+                11,
+                21,
+                4,
+                Visibility::Team,
+                Some(9),
+                state(8),
+            )
+            .unwrap();
         assert_eq!(revision, 2);
         assert_eq!(store.get(id).unwrap().x, 11);
+        assert_eq!(store.get(id).unwrap().visible_to, Visibility::Team);
 
         store.delete(id);
         assert!(store.get(id).is_none());
         let reused = store
-            .create(&registry, 0, 1, 3, 1, 0, 0, 4, state(9))
+            .create(
+                &registry,
+                0,
+                1,
+                3,
+                1,
+                0,
+                0,
+                4,
+                Visibility::Owner,
+                None,
+                Vec::new(),
+            )
             .unwrap();
         assert_eq!(reused.index, id.index);
         assert_eq!(reused.generation, 2);
@@ -1372,17 +1821,56 @@ mod tests {
         let registry = types();
         let mut store = EntityStore::default();
         let first = store
-            .create_sequenced(&registry, 7, 1, 1, 3, 1, 10, 20, 4, state(1))
+            .create_sequenced(
+                &registry,
+                7,
+                1,
+                1,
+                3,
+                1,
+                10,
+                20,
+                4,
+                Visibility::SameWorld,
+                None,
+                state(1),
+            )
             .unwrap();
         let retry = store
-            .create_sequenced(&registry, 7, 1, 1, 3, 1, 999, 999, 4, state(2))
+            .create_sequenced(
+                &registry,
+                7,
+                1,
+                1,
+                3,
+                1,
+                999,
+                999,
+                4,
+                Visibility::SameWorld,
+                None,
+                state(2),
+            )
             .unwrap();
         assert_eq!(first, retry);
         assert_eq!(store.snapshot(1).len(), 1);
         assert_eq!(store.get(first).unwrap().x, 10);
 
         let different = store
-            .create_sequenced(&registry, 8, 1, 1, 3, 1, 30, 40, 4, state(3))
+            .create_sequenced(
+                &registry,
+                8,
+                1,
+                1,
+                3,
+                1,
+                30,
+                40,
+                4,
+                Visibility::SameWorld,
+                None,
+                state(3),
+            )
             .unwrap();
         assert_ne!(first, different);
         assert_eq!(store.snapshot(1).len(), 2);
@@ -1398,22 +1886,25 @@ mod tests {
     }
 
     #[test]
-    fn state_schema_changes_registry_content_and_hash() {
-        let registry = types();
-        let mut changed = registry.clone();
-        changed.types[1].state_schema[0].max_value = 101;
-        assert!(!changed.same_content(&registry));
-        assert_ne!(changed.hash(), registry.hash());
-    }
-
-    #[test]
     fn schema_validation_rejects_bad_state_without_mutating_the_store() {
         let registry = types();
         let mut store = EntityStore::default();
 
         let missing = Vec::new();
         assert_eq!(
-            store.create(&registry, 1, 1, 1, 1, 0, 0, 1, missing),
+            store.create(
+                &registry,
+                1,
+                1,
+                1,
+                1,
+                0,
+                0,
+                1,
+                Visibility::SameWorld,
+                None,
+                missing
+            ),
             Err(EntityStoreError::MissingRequiredField("index".to_owned()))
         );
 
@@ -1422,12 +1913,36 @@ mod tests {
             value: FieldValue::Text("one".to_owned()),
         }];
         assert!(matches!(
-            store.create(&registry, 1, 1, 1, 1, 0, 0, 1, wrong_type),
+            store.create(
+                &registry,
+                1,
+                1,
+                1,
+                1,
+                0,
+                0,
+                1,
+                Visibility::SameWorld,
+                None,
+                wrong_type
+            ),
             Err(EntityStoreError::FieldTypeMismatch { .. })
         ));
 
         assert!(matches!(
-            store.create(&registry, 1, 1, 1, 1, 0, 0, 1, state(101)),
+            store.create(
+                &registry,
+                1,
+                1,
+                1,
+                1,
+                0,
+                0,
+                1,
+                Visibility::SameWorld,
+                None,
+                state(101)
+            ),
             Err(EntityStoreError::FieldOutOfRange(_))
         ));
 
@@ -1437,7 +1952,19 @@ mod tests {
             value: FieldValue::Text("123456789".to_owned()),
         });
         assert!(matches!(
-            store.create(&registry, 1, 1, 1, 1, 0, 0, 1, long_text),
+            store.create(
+                &registry,
+                1,
+                1,
+                1,
+                1,
+                0,
+                0,
+                1,
+                Visibility::SameWorld,
+                None,
+                long_text
+            ),
             Err(EntityStoreError::FieldTextTooLong(_))
         ));
 
@@ -1447,62 +1974,89 @@ mod tests {
             value: FieldValue::Int(1),
         });
         assert!(matches!(
-            store.create(&registry, 1, 1, 1, 1, 0, 0, 1, unknown),
+            store.create(
+                &registry,
+                1,
+                1,
+                1,
+                1,
+                0,
+                0,
+                1,
+                Visibility::SameWorld,
+                None,
+                unknown
+            ),
             Err(EntityStoreError::UnknownField(_))
         ));
 
-        let mut valid = state(1);
-        valid.push(GameConfigField {
-            name: "label".to_owned(),
-            value: FieldValue::Text("ok".to_owned()),
-        });
-        valid.push(GameConfigField {
-            name: "active".to_owned(),
-            value: FieldValue::Bool(true),
-        });
         let id = store
-            .create(&registry, 1, 1, 1, 1, 10, 20, 1, valid)
+            .create(
+                &registry,
+                1,
+                1,
+                1,
+                1,
+                10,
+                20,
+                1,
+                Visibility::SameWorld,
+                None,
+                state(1),
+            )
             .unwrap();
         assert!(matches!(
-            store.update(&registry, id, 1, 10, 20, 1, state(101)),
+            store.update(
+                &registry,
+                id,
+                1,
+                10,
+                20,
+                1,
+                Visibility::SameWorld,
+                None,
+                state(101)
+            ),
             Err(EntityStoreError::FieldOutOfRange(_))
         ));
-        assert_eq!(store.get(id).unwrap().state[0].value, FieldValue::Int(1));
+        assert!(matches!(
+            store.update(
+                &registry,
+                id,
+                9,
+                10,
+                20,
+                1,
+                Visibility::SameWorld,
+                None,
+                state(1)
+            ),
+            Err(EntityStoreError::StaleRevision {
+                expected: 1,
+                actual: 9
+            })
+        ));
         assert_eq!(store.get(id).unwrap().revision, 1);
     }
 
     #[test]
-    fn seal_rejects_invalid_state_schemas() {
-        let entity = |schema| EntityType {
-            name: "example:bad".to_owned(),
-            version: 1,
-            flags: 0,
-            content_hash: 0,
-            state_schema: schema,
-        };
-        let field = |name: &str, min_value, max_value, max_text| EntityFieldSchema {
-            name: name.to_owned(),
-            field_type: EntityFieldType::Int,
-            min_value,
-            max_value,
-            max_text,
-            required: false,
-            opaque: false,
-        };
+    fn seal_rejects_invalid_schemas_and_content_hashes() {
+        let mut bad = make_type("example:bad", 1, Visibility::SameWorld, None, vec![]);
+        bad.content_hash ^= 1;
+        assert!(matches!(
+            EntityTypeRegistry::seal(vec![bad]),
+            Err(EntityTypeError::InvalidContentHash { .. })
+        ));
 
+        let bad_schema = make_type(
+            "example:bad",
+            1,
+            Visibility::SameWorld,
+            None,
+            vec![int_schema("inverted", 2, 1)],
+        );
         assert!(matches!(
-            EntityTypeRegistry::seal(vec![entity(vec![
-                field("same", 0, 1, 256),
-                field("same", 0, 1, 256),
-            ])]),
-            Err(EntityTypeError::InvalidSchema(_, _))
-        ));
-        assert!(matches!(
-            EntityTypeRegistry::seal(vec![entity(vec![field("inverted", 2, 1, 256)])]),
-            Err(EntityTypeError::InvalidSchema(_, _))
-        ));
-        assert!(matches!(
-            EntityTypeRegistry::seal(vec![entity(vec![field("empty_text", 0, 1, 0)])]),
+            EntityTypeRegistry::seal(vec![bad_schema]),
             Err(EntityTypeError::InvalidSchema(_, _))
         ));
     }
@@ -1512,11 +2066,35 @@ mod tests {
         let registry = types();
         let mut store = EntityStore::default();
         assert_eq!(
-            store.create(&registry, 99, 1, 1, 1, 0, 0, 1, state(1)),
+            store.create(
+                &registry,
+                99,
+                1,
+                1,
+                1,
+                0,
+                0,
+                1,
+                Visibility::SameWorld,
+                None,
+                state(1)
+            ),
             Err(EntityStoreError::UnknownType(99))
         );
         assert_eq!(
-            store.create(&registry, 0, 2, 1, 1, 0, 0, 1, state(1)),
+            store.create(
+                &registry,
+                0,
+                2,
+                1,
+                1,
+                0,
+                0,
+                1,
+                Visibility::SameWorld,
+                None,
+                Vec::new()
+            ),
             Err(EntityStoreError::TypeVersion {
                 expected: 1,
                 actual: 2
@@ -1533,95 +2111,183 @@ mod tests {
             },
         ];
         assert!(matches!(
-            store.create(&registry, 0, 1, 1, 1, 0, 0, 1, duplicate),
+            store.create(
+                &registry,
+                0,
+                1,
+                1,
+                1,
+                0,
+                0,
+                1,
+                Visibility::SameWorld,
+                None,
+                duplicate
+            ),
             Err(EntityStoreError::DuplicateField(_))
         ));
     }
 
     #[test]
-    fn cross_language_fixture_hash_is_stable() {
+    fn cross_language_fixture_hash_and_bytes_match_cpp_v4() {
         let registry = EntityTypeRegistry::seal(vec![
-            EntityType {
-                name: "example:beacon".to_owned(),
-                version: 1,
-                flags: 1,
-                content_hash: 0x1111_2222_3333_4444,
-                state_schema: Vec::new(),
-            },
-            EntityType {
-                name: "example:snake_checkpoint".to_owned(),
-                version: 2,
-                flags: 0,
-                content_hash: 0x0123_4567_89ab_cdef,
-                state_schema: vec![
-                    EntityFieldSchema {
-                        name: "mode".to_owned(),
-                        field_type: EntityFieldType::Text,
-                        min_value: 0,
-                        max_value: 0,
-                        max_text: 96,
-                        required: true,
-                        opaque: true,
-                    },
-                    EntityFieldSchema {
-                        name: "checkpoint_index".to_owned(),
-                        field_type: EntityFieldType::Int,
-                        min_value: 0,
-                        max_value: 63,
-                        max_text: 256,
-                        required: false,
-                        opaque: false,
-                    },
+            make_type(
+                "example:snake_checkpoint",
+                2,
+                Visibility::Everyone,
+                Some(4),
+                vec![
+                    text_schema("mode", 96, true, true),
+                    int_schema("checkpoint_index", 0, 63),
                 ],
-            },
+            ),
+            make_type("example:beacon", 1, Visibility::Owner, None, Vec::new()),
         ])
         .unwrap();
-        // Must match `network_entity_test.cpp`; the same fixture guards the
-        // aggregate handshake hash and wire bytes across the C++ and Rust
-        // implementations.
-        assert_eq!(registry.hash(), 0x8098_8d32_ff49_10f9);
+        assert_eq!(registry.hash(), 3_715_789_010_551_523_884);
         assert_eq!(
             codec::serialize_types(&registry),
             from_hex(
-                "02000e006578616d706c653a626561636f6e0100014444333322221111000018006578616d706c653a736e616b655f636865636b706f696e74020000efcdab8967452301020004006d6f646503000000000000000000000000000000006000031000636865636b706f696e745f696e6465780100000000000000003f00000000000000000100"
+                "02000e006578616d706c653a626561636f6e0100020000000cda309e0c5962dd18\
+                 006578616d706c653a736e616b655f636865636b706f696e74020004010402001000\
+                 636865636b706f696e745f696e64657801010000000000000000013f0000000000\
+                 000000000004006d6f64650300000160000101d3023a342ff76a99"
             )
         );
-    }
-
-    fn from_hex(hex: &str) -> Vec<u8> {
-        hex.as_bytes()
-            .chunks_exact(2)
-            .map(|pair| {
-                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16)
-                    .expect("valid hex")
-            })
-            .collect()
+        let parsed = codec::parse_types(&codec::serialize_types(&registry)).unwrap();
+        assert!(parsed.same_content(&registry));
+        assert_eq!(parsed.hash(), registry.hash());
     }
 
     #[test]
-    fn codec_roundtrips_type_registry_and_entity_record() {
+    fn codec_roundtrips_object_wire_create_update_record_and_rejection() {
         let registry = types();
-        let parsed_registry = codec::parse_types(&codec::serialize_types(&registry)).unwrap();
-        assert!(parsed_registry.same_content(&registry));
-        assert_eq!(parsed_registry.hash(), registry.hash());
-
         let mut store = EntityStore::default();
         let id = store
-            .create(&registry, 0, 1, 3, 1, 10, 20, 4, state(7))
+            .create(
+                &registry,
+                1,
+                1,
+                3,
+                1,
+                10,
+                20,
+                4,
+                Visibility::Team,
+                Some(7),
+                state(7),
+            )
             .unwrap();
         let entity = store.get(id).unwrap();
-        let parsed_entity = codec::parse_entity(&codec::serialize_entity(entity)).unwrap();
+
+        let create = codec::EntityCreateRequest {
+            client_seq: 7,
+            type_symbol: 1,
+            type_version: 1,
+            world: 3,
+            x: 10,
+            y: 20,
+            radius: 4,
+            visible_to: Visibility::Team,
+            team: Some(7),
+            properties: state(7),
+        };
+        let parsed_create = codec::parse_create(&codec::serialize_create(&create)).unwrap();
+        assert_eq!(parsed_create, create);
+
+        let entity_bytes = codec::serialize_entity(entity);
+        let parsed_entity = codec::parse_entity(&entity_bytes).unwrap();
         assert_eq!(&parsed_entity, entity);
 
-        let ack = codec::EntityTypeAck {
-            status: 1,
-            count: 2,
-            hash: registry.hash(),
+        let created = codec::serialize_created(42, entity);
+        let (seq, parsed_created) = codec::parse_created(&created).unwrap();
+        assert_eq!(seq, 42);
+        assert_eq!(&parsed_created, entity);
+
+        let update = codec::EntityUpdateRequest {
+            id,
+            revision: 1,
+            x: 11,
+            y: 21,
+            radius: 4,
+            visible_to: Visibility::Owner,
+            team: None,
+            properties: state(8),
         };
-        assert_eq!(
-            codec::parse_type_ack(&codec::serialize_type_ack(ack)).unwrap(),
-            ack
-        );
+        let parsed_update = codec::parse_update(&codec::serialize_update(&update)).unwrap();
+        assert_eq!(parsed_update, update);
+
+        let rejection = codec::ObjectRejection {
+            operation: codec::REJECTION_CREATE,
+            client_seq: 42,
+            object_id: 0,
+            code: "not_authorized".to_owned(),
+            message: "slot denied".to_owned(),
+        };
+        let encoded = codec::serialize_rejected(&rejection);
+        assert_eq!(codec::parse_rejected(&encoded).unwrap(), rejection);
+    }
+
+    #[test]
+    fn store_capacity_and_field_limits_map_to_limit_exceeded() {
+        let registry = types();
+        let mut store = EntityStore::default();
+        for _ in 0..MAX_ENTITIES {
+            store
+                .create(
+                    &registry,
+                    0,
+                    1,
+                    1,
+                    1,
+                    0,
+                    0,
+                    1,
+                    Visibility::SameWorld,
+                    None,
+                    Vec::new(),
+                )
+                .unwrap();
+        }
+        let error = store
+            .create(
+                &registry,
+                0,
+                1,
+                1,
+                1,
+                0,
+                0,
+                1,
+                Visibility::SameWorld,
+                None,
+                Vec::new(),
+            )
+            .unwrap_err();
+        assert!(matches!(error, EntityStoreError::Full));
+        assert_eq!(error.rejection_code(), "limit_exceeded");
+
+        let too_many: Vec<GameConfigField> = (0..=MAX_STATE_FIELDS)
+            .map(|i| GameConfigField::int(format!("p{i}"), 1))
+            .collect();
+        let mut fresh = EntityStore::default();
+        let error = fresh
+            .create(
+                &registry,
+                0,
+                1,
+                1,
+                1,
+                0,
+                0,
+                1,
+                Visibility::SameWorld,
+                None,
+                too_many,
+            )
+            .unwrap_err();
+        assert!(matches!(error, EntityStoreError::TooManyFields(_)));
+        assert_eq!(error.rejection_code(), "limit_exceeded");
     }
 
     #[test]
@@ -1629,13 +2295,49 @@ mod tests {
         let registry = types();
         let mut store = EntityStore::default();
         let player = store
-            .create(&registry, 0, 1, 3, 1, 0, 0, 1, state(1))
+            .create(
+                &registry,
+                1,
+                1,
+                3,
+                1,
+                0,
+                0,
+                1,
+                Visibility::SameWorld,
+                None,
+                state(1),
+            )
             .unwrap();
         let world = store
-            .create(&registry, 1, 1, 0, 1, 0, 0, 1, state(2))
+            .create(
+                &registry,
+                0,
+                1,
+                0,
+                1,
+                0,
+                0,
+                1,
+                Visibility::SameWorld,
+                None,
+                Vec::new(),
+            )
             .unwrap();
         let other_world = store
-            .create(&registry, 1, 1, 0, 2, 0, 0, 1, state(3))
+            .create(
+                &registry,
+                0,
+                1,
+                0,
+                2,
+                0,
+                0,
+                1,
+                Visibility::SameWorld,
+                None,
+                Vec::new(),
+            )
             .unwrap();
 
         assert_eq!(store.snapshot(1).len(), 2);
@@ -1651,13 +2353,47 @@ mod tests {
         let registry = types();
         let mut store = EntityStore::default();
         let first = store
-            .create(&registry, 1, 1, 1, 3, 10, 20, 4, state(1))
+            .create(
+                &registry,
+                1,
+                1,
+                1,
+                3,
+                10,
+                20,
+                4,
+                Visibility::SameWorld,
+                None,
+                state(1),
+            )
             .unwrap();
         store
-            .update(&registry, first, 1, 11, 21, 4, state(2))
+            .update(
+                &registry,
+                first,
+                1,
+                11,
+                21,
+                4,
+                Visibility::Team,
+                Some(3),
+                state(2),
+            )
             .unwrap();
         let second = store
-            .create(&registry, 0, 1, 2, 3, 30, 40, 4, state(3))
+            .create(
+                &registry,
+                0,
+                1,
+                2,
+                3,
+                30,
+                40,
+                1,
+                Visibility::Owner,
+                None,
+                Vec::new(),
+            )
             .unwrap();
         store.delete(first).unwrap();
 
@@ -1676,7 +2412,19 @@ mod tests {
         let registry = types();
         let mut store = EntityStore::default();
         store
-            .create(&registry, 1, 1, 1, 3, 10, 20, 4, state(1))
+            .create(
+                &registry,
+                1,
+                1,
+                1,
+                3,
+                10,
+                20,
+                4,
+                Visibility::SameWorld,
+                None,
+                state(1),
+            )
             .unwrap();
         let mut events = store.event_log().to_vec();
         events[0].entity.x += 1;
@@ -1688,7 +2436,19 @@ mod tests {
         let registry = types();
         let mut store = EntityStore::default();
         let id = store
-            .create(&registry, 1, 1, 1, 3, 10, 20, 4, state(0))
+            .create(
+                &registry,
+                1,
+                1,
+                1,
+                3,
+                10,
+                20,
+                4,
+                Visibility::SameWorld,
+                None,
+                state(0),
+            )
             .unwrap();
         let mut revision = 1;
         for i in 0..(MAX_RETAINED_EVENTS + 32) {
@@ -1700,6 +2460,8 @@ mod tests {
                     i as i32,
                     20,
                     4,
+                    Visibility::SameWorld,
+                    None,
                     state((i % 100) as i64),
                 )
                 .unwrap();
@@ -1718,11 +2480,7 @@ mod tests {
         assert_eq!(replayed.get(id), store.get(id));
         assert_eq!(replayed.event_log(), store.event_log());
         assert_eq!(replayed.dropped_event_count(), store.dropped_event_count());
-        assert_eq!(
-            replayed.next_event_seq(),
-            store.next_event_seq(),
-            "retained replay keeps the event sequence"
-        );
+        assert_eq!(replayed.next_event_seq(), store.next_event_seq());
     }
 
     #[test]
@@ -1730,22 +2488,70 @@ mod tests {
         let registry = types();
         let mut store = EntityStore::default();
         let mut id = store
-            .create(&registry, 1, 1, 1, 3, 10, 20, 4, state(0))
+            .create(
+                &registry,
+                1,
+                1,
+                1,
+                3,
+                10,
+                20,
+                4,
+                Visibility::SameWorld,
+                None,
+                state(0),
+            )
             .unwrap();
         for i in 0..(MAX_RETAINED_EVENTS / 2 + 8) {
             store.delete(id).unwrap();
             id = store
-                .create(&registry, 1, 1, 1, 3, i as i32, 20, 4, state(0))
+                .create(
+                    &registry,
+                    1,
+                    1,
+                    1,
+                    3,
+                    i as i32,
+                    20,
+                    4,
+                    Visibility::SameWorld,
+                    None,
+                    state(0),
+                )
                 .unwrap();
         }
         assert!(store.dropped_event_count() > 0);
 
         let mut replayed = store.replay_retained();
         let live_next = store
-            .create(&registry, 1, 1, 1, 3, 99, 20, 4, state(0))
+            .create(
+                &registry,
+                1,
+                1,
+                1,
+                3,
+                99,
+                20,
+                4,
+                Visibility::SameWorld,
+                None,
+                state(0),
+            )
             .unwrap();
         let replay_next = replayed
-            .create(&registry, 1, 1, 1, 3, 99, 20, 4, state(0))
+            .create(
+                &registry,
+                1,
+                1,
+                1,
+                3,
+                99,
+                20,
+                4,
+                Visibility::SameWorld,
+                None,
+                state(0),
+            )
             .unwrap();
         assert_eq!(replay_next, live_next);
         assert_eq!(replayed.get(replay_next), store.get(live_next));

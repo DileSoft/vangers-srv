@@ -5,7 +5,7 @@ use std::ffi::CStr;
 use std::rc::Rc;
 
 use crate::client::ClientID;
-use crate::game_config::{Authority, AuthorityPolicy, GameConfig};
+use crate::game_config::{GameConfig, GameOperation};
 use crate::mod_entity::{EntityStore, EntityTypeRegistry, ModEntity, Visibility};
 use crate::mod_manifest::ModManifest;
 use crate::player::{Player, Status as PlayerStatus};
@@ -42,7 +42,6 @@ pub struct Game {
     /// Client that configured the game. Host-authority entities may only be
     /// created or modified by it.
     pub host_client_id: Option<ClientID>,
-    pub authority: AuthorityPolicy,
     pub mod_manifest: ModManifest,
     pub entity_types: Option<EntityTypeRegistry>,
     pub mod_entities: EntityStore,
@@ -93,7 +92,6 @@ impl Game {
             config: None, // used_players_ids: 0,
             game_config: None,
             host_client_id: None,
-            authority: AuthorityPolicy::default(),
             mod_manifest: ModManifest::default(),
             entity_types: None,
             mod_entities: EntityStore::default(),
@@ -255,36 +253,35 @@ impl Game {
         }
 
         let typed = typed.unwrap_or_else(|| GameConfig::from_legacy(&config));
-        let authority = typed
-            .authority_policy()
-            .map_err(|_| "invalid authority policy")?;
-        self.authority = authority;
+        if let Err(error) = typed.validate() {
+            return Err(Box::leak(error.to_string().into_boxed_str()));
+        }
         self.game_config = Some(typed);
         self.config = Some(config);
         Ok(())
     }
 
-    /// Enforces the mode's declared authority for a replicated entity action.
-    /// `owner` is the stored entity owner; it is ignored for creates because
-    /// the creating client becomes the owner.
+    /// Enforces the active mode's declared slot `access` policy for a
+    /// replicated object action. A type without a slot uses `default_access`;
+    /// before configuration the owner policy is used as the default.
     pub fn authorize_entity(
         &self,
         client_id: ClientID,
         bind: u8,
         operation: EntityOperation,
-        role: &str,
+        object_type: &str,
         owner: u8,
     ) -> bool {
-        let rule = self.authority.rule(role);
-        let authority = match operation {
-            EntityOperation::Create => rule.create,
-            EntityOperation::Update => rule.update,
-            EntityOperation::Delete => rule.delete,
+        let operation = match operation {
+            EntityOperation::Create => GameOperation::Create,
+            EntityOperation::Update => GameOperation::Update,
+            EntityOperation::Delete => GameOperation::Delete,
         };
-        match authority {
-            Authority::Host => self.host_client_id == Some(client_id),
-            Authority::SelfOnly => operation == EntityOperation::Create || owner == bind,
-            Authority::Shared => true,
+        let is_host = self.host_client_id == Some(client_id);
+        let is_owner = owner == bind;
+        match &self.game_config {
+            Some(config) => config.allows(object_type, operation, is_host, is_owner),
+            None => operation == GameOperation::Create || is_owner,
         }
     }
 
@@ -300,15 +297,16 @@ impl Game {
     }
 
     /// Whether `viewer_bind` may see `entity` through the snapshot/relay.
+    /// World filtering for `SameWorld` is done by the caller.
     pub fn entity_visible_to(&self, entity: &ModEntity, viewer_bind: u8) -> bool {
-        match entity.visibility() {
-            Visibility::World => true,
+        match entity.visible_to {
+            Visibility::SameWorld => true,
             Visibility::Owner => entity.owner == viewer_bind,
             Visibility::Team => {
-                let team = entity.team().unwrap_or_else(|| self.team_of(entity.owner));
+                let team = entity.team.unwrap_or_else(|| self.team_of(entity.owner));
                 self.team_of(viewer_bind) == team
             }
-            Visibility::Global => true,
+            Visibility::Everyone => true,
         }
     }
 

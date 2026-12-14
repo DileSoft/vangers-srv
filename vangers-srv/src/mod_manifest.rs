@@ -1,29 +1,69 @@
-// Mod-set manifest exchanged before attach.
+// Mod-set manifest exchanged before attach (VANGERS-MODS/2).
 //
 // The server deliberately does not load mod content. It stores the manifest
 // declared by the client, freezes it into the game on creation and compares
 // every later client against it. The manifest is a canonical, self-describing
-// list; the aggregate hash is recomputed here so a malformed or inconsistent
-// declaration is rejected before it can reach a game.
+// list; the aggregate manifest_hash is recomputed here so a malformed or
+// inconsistent declaration is rejected before it can reach a game.
 
 use crate::protocol::{Action, Packet};
 
-pub const CAPABILITY: &[u8] = b"VANGERS-MODS/1";
+pub const CAPABILITY: &[u8] = b"VANGERS-MODS/2";
 
-pub const MANIFEST_VERSION: u16 = 1;
+pub const MANIFEST_VERSION: u16 = 2;
 pub const MAX_MODS: usize = 64;
 pub const MAX_NAME_LEN: usize = 96;
 pub const MAX_VERSION_LEN: usize = 32;
+pub const MAX_REQUIRES: usize = 64;
+pub const MAX_DEPENDENCIES: usize = 64;
+pub const MAX_DEPENDENCY_OP_LEN: usize = 8;
+pub const MAX_DEPENDENCY_VERSION_LEN: usize = 32;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModDependency {
+    pub name: String,
+    /// Empty when the dependency accepts any version.
+    pub op: String,
+    pub version: String,
+}
+
+impl ModDependency {
+    pub fn new(name: impl Into<String>, op: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            op: op.into(),
+            version: version.into(),
+        }
+    }
+
+    /// Canonical text form hashed into the aggregate manifest hash.
+    pub fn normalized(&self) -> String {
+        if self.op.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{} {} {}", self.name, self.op, self.version)
+        }
+    }
+
+    fn valid(&self) -> bool {
+        !self.name.is_empty()
+            && self.name.len() <= MAX_NAME_LEN
+            && self.op.len() <= MAX_DEPENDENCY_OP_LEN
+            && self.version.len() <= MAX_DEPENDENCY_VERSION_LEN
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModEntry {
     pub name: String,
     pub version: String,
-    pub content_hash: u64,
+    pub package_hash: u64,
     pub flags: u8,
+    pub requires: Vec<String>,
+    pub dependencies: Vec<ModDependency>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -43,10 +83,14 @@ pub enum ModManifestError {
     TooManyMods(usize),
     #[error("manifest entry {0} is truncated")]
     TruncatedEntry(usize),
-    #[error("manifest entry {0} name is too long")]
-    NameTooLong(usize),
-    #[error("manifest entry {0} version is too long")]
-    VersionTooLong(usize),
+    #[error("manifest entry {index} (`{name}`) name is too long")]
+    NameTooLong { index: usize, name: String },
+    #[error("manifest entry {index} (`{name}`) version is too long")]
+    VersionTooLong { index: usize, name: String },
+    #[error("manifest entry {index} (`{name}`) requires list is malformed")]
+    MalformedRequires { index: usize, name: String },
+    #[error("manifest entry {index} (`{name}`) dependency list is malformed")]
+    MalformedDependency { index: usize, name: String },
     #[error("manifest entry {0} is not valid UTF-8")]
     InvalidText(usize),
     #[error("manifest aggregate hash is {declared:016x}, expected {computed:016x}")]
@@ -59,20 +103,57 @@ impl ModEntry {
     pub fn new(
         name: impl Into<String>,
         version: impl Into<String>,
-        content_hash: u64,
+        package_hash: u64,
         flags: u8,
     ) -> Self {
         Self {
             name: name.into(),
             version: version.into(),
-            content_hash,
+            package_hash,
             flags,
+            requires: Vec::new(),
+            dependencies: Vec::new(),
         }
+    }
+
+    pub fn with_requires(mut self, requires: Vec<String>) -> Self {
+        self.requires = requires;
+        self
+    }
+
+    pub fn with_dependencies(mut self, dependencies: Vec<ModDependency>) -> Self {
+        self.dependencies = dependencies;
+        self
+    }
+
+    fn normalize(&mut self) {
+        self.requires.sort();
+        self.dependencies.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then(a.op.cmp(&b.op))
+                .then(a.version.cmp(&b.version))
+        });
+    }
+
+    fn valid(&self) -> bool {
+        self.name.len() <= MAX_NAME_LEN
+            && self.version.len() <= MAX_VERSION_LEN
+            && self.requires.len() <= MAX_REQUIRES
+            && self.dependencies.len() <= MAX_DEPENDENCIES
+            && self
+                .requires
+                .iter()
+                .all(|capability| capability.len() <= MAX_NAME_LEN)
+            && self.dependencies.iter().all(ModDependency::valid)
     }
 }
 
 impl ModManifest {
     pub fn new(game_id: u32, mut entries: Vec<ModEntry>) -> Self {
+        for entry in &mut entries {
+            entry.normalize();
+        }
         entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
         let hash = compute_hash(&entries);
         Self {
@@ -89,6 +170,84 @@ impl ModManifest {
     /// Compares the content of two manifests, ignoring the requested game id.
     pub fn same_content(&self, other: &Self) -> bool {
         self.hash == other.hash && self.entries == other.entries
+    }
+
+    /// Human-readable description of the first content difference, naming the
+    /// affected mod instead of returning a generic mismatch.
+    pub fn mismatch_detail(&self, other: &Self) -> Option<String> {
+        if self.same_content(other) {
+            return None;
+        }
+        if self.hash != other.hash {
+            // Continue with entry-level diagnostics so the message can name
+            // the mod. Fall back to the aggregate hash when entries look equal.
+            if self.entries == other.entries {
+                return Some(format!(
+                    "manifest_hash expected {:016x}, got {:016x}",
+                    self.hash, other.hash
+                ));
+            }
+        }
+        let mut left = self.entries.iter().peekable();
+        let mut right = other.entries.iter().peekable();
+        while left.peek().is_some() || right.peek().is_some() {
+            match (left.peek(), right.peek()) {
+                (Some(a), Some(b)) if a.name == b.name && a.version == b.version => {
+                    if a != b {
+                        let field = if a.package_hash != b.package_hash {
+                            format!(
+                                "package_hash expected {:016x}, got {:016x}",
+                                a.package_hash, b.package_hash
+                            )
+                        } else if a.flags != b.flags {
+                            format!("flags expected {}, got {}", a.flags, b.flags)
+                        } else if a.requires != b.requires {
+                            "requires differs".to_owned()
+                        } else {
+                            "dependencies differs".to_owned()
+                        };
+                        return Some(format!("mod `{}` {}: {field}", a.name, a.version));
+                    }
+                    left.next();
+                    right.next();
+                }
+                (Some(a), Some(b)) if a.name == b.name => {
+                    return Some(format!(
+                        "mod `{}` version expected {}, got {}",
+                        a.name, a.version, b.version
+                    ));
+                }
+                (Some(a), Some(b)) => {
+                    if a.name < b.name {
+                        return Some(format!(
+                            "mod `{}` {} is missing on the server",
+                            a.name, a.version
+                        ));
+                    }
+                    return Some(format!(
+                        "mod `{}` {} is missing on the client",
+                        b.name, b.version
+                    ));
+                }
+                (Some(a), None) => {
+                    return Some(format!(
+                        "mod `{}` {} is missing on the server",
+                        a.name, a.version
+                    ));
+                }
+                (None, Some(b)) => {
+                    return Some(format!(
+                        "mod `{}` {} is missing on the client",
+                        b.name, b.version
+                    ));
+                }
+                (None, None) => break,
+            }
+        }
+        Some(format!(
+            "manifest_hash expected {:016x}, got {:016x}",
+            self.hash, other.hash
+        ))
     }
 
     /// Parses a MOD_MANIFEST packet and validates its size, text and hash.
@@ -111,42 +270,93 @@ impl ModManifest {
 
         let mut entries = Vec::with_capacity(count);
         for index in 0..count {
-            let name_len = cursor
-                .u16()
-                .ok_or(ModManifestError::TruncatedEntry(index))?
-                as usize;
-            if name_len > MAX_NAME_LEN {
-                return Err(ModManifestError::NameTooLong(index));
-            }
-            let name = cursor
-                .bytes(name_len)
+            let name = read_string(&mut cursor, MAX_NAME_LEN)
                 .ok_or(ModManifestError::TruncatedEntry(index))?;
-            let version_len = cursor
-                .u16()
-                .ok_or(ModManifestError::TruncatedEntry(index))?
-                as usize;
-            if version_len > MAX_VERSION_LEN {
-                return Err(ModManifestError::VersionTooLong(index));
+            if name.len() > MAX_NAME_LEN {
+                return Err(ModManifestError::NameTooLong {
+                    index,
+                    name: name.chars().take(24).collect(),
+                });
             }
-            let version = cursor
-                .bytes(version_len)
+            let version = read_string(&mut cursor, MAX_VERSION_LEN)
                 .ok_or(ModManifestError::TruncatedEntry(index))?;
-            let content_hash = cursor
+            if version.len() > MAX_VERSION_LEN {
+                return Err(ModManifestError::VersionTooLong { index, name });
+            }
+            let package_hash = cursor
                 .u64()
                 .ok_or(ModManifestError::TruncatedEntry(index))?;
             let flags = cursor.u8().ok_or(ModManifestError::TruncatedEntry(index))?;
 
-            let name = std::str::from_utf8(name)
-                .map_err(|_| ModManifestError::InvalidText(index))?
-                .to_owned();
-            let version = std::str::from_utf8(version)
-                .map_err(|_| ModManifestError::InvalidText(index))?
-                .to_owned();
+            let requires_count = cursor.u16().ok_or(ModManifestError::MalformedRequires {
+                index,
+                name: name.clone(),
+            })? as usize;
+            if requires_count > MAX_REQUIRES {
+                return Err(ModManifestError::MalformedRequires { index, name });
+            }
+            let mut requires = Vec::with_capacity(requires_count);
+            for _ in 0..requires_count {
+                let capability = read_string(&mut cursor, MAX_NAME_LEN).ok_or_else(|| {
+                    ModManifestError::MalformedRequires {
+                        index,
+                        name: name.clone(),
+                    }
+                })?;
+                requires.push(capability);
+            }
+
+            let dependency_count =
+                cursor
+                    .u16()
+                    .ok_or_else(|| ModManifestError::MalformedDependency {
+                        index,
+                        name: name.clone(),
+                    })? as usize;
+            if dependency_count > MAX_DEPENDENCIES {
+                return Err(ModManifestError::MalformedDependency { index, name });
+            }
+            let mut dependencies = Vec::with_capacity(dependency_count);
+            for _ in 0..dependency_count {
+                let dep_name = read_string(&mut cursor, MAX_NAME_LEN).ok_or_else(|| {
+                    ModManifestError::MalformedDependency {
+                        index,
+                        name: name.clone(),
+                    }
+                })?;
+                let op = read_string(&mut cursor, MAX_DEPENDENCY_OP_LEN).ok_or_else(|| {
+                    ModManifestError::MalformedDependency {
+                        index,
+                        name: name.clone(),
+                    }
+                })?;
+                let dep_version =
+                    read_string(&mut cursor, MAX_DEPENDENCY_VERSION_LEN).ok_or_else(|| {
+                        ModManifestError::MalformedDependency {
+                            index,
+                            name: name.clone(),
+                        }
+                    })?;
+                let dependency = ModDependency {
+                    name: dep_name,
+                    op,
+                    version: dep_version,
+                };
+                if !dependency.valid() {
+                    return Err(ModManifestError::MalformedDependency {
+                        index,
+                        name: name.clone(),
+                    });
+                }
+                dependencies.push(dependency);
+            }
             entries.push(ModEntry {
                 name,
                 version,
-                content_hash,
+                package_hash,
                 flags,
+                requires,
+                dependencies,
             });
         }
 
@@ -154,35 +364,38 @@ impl ModManifest {
             return Err(ModManifestError::TrailingBytes(cursor.remaining()));
         }
 
-        entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
-        let computed = compute_hash(&entries);
-        if computed != declared_hash {
+        let manifest = Self::new(game_id, entries);
+        if manifest.hash != declared_hash {
             return Err(ModManifestError::HashMismatch {
                 declared: declared_hash,
-                computed,
+                computed: manifest.hash,
             });
         }
-
-        Ok(Self {
-            game_id,
-            hash: declared_hash,
-            entries,
-        })
+        Ok(manifest)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
+        let manifest = Self::new(self.game_id, self.entries.clone());
         let mut out = Vec::new();
         out.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.game_id.to_le_bytes());
-        out.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
-        out.extend_from_slice(&self.hash.to_le_bytes());
-        for entry in &self.entries {
-            out.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
-            out.extend_from_slice(entry.name.as_bytes());
-            out.extend_from_slice(&(entry.version.len() as u16).to_le_bytes());
-            out.extend_from_slice(entry.version.as_bytes());
-            out.extend_from_slice(&entry.content_hash.to_le_bytes());
+        out.extend_from_slice(&manifest.game_id.to_le_bytes());
+        out.extend_from_slice(&(manifest.entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&manifest.hash.to_le_bytes());
+        for entry in &manifest.entries {
+            push_string(&mut out, &entry.name);
+            push_string(&mut out, &entry.version);
+            out.extend_from_slice(&entry.package_hash.to_le_bytes());
             out.push(entry.flags);
+            out.extend_from_slice(&(entry.requires.len() as u16).to_le_bytes());
+            for capability in &entry.requires {
+                push_string(&mut out, capability);
+            }
+            out.extend_from_slice(&(entry.dependencies.len() as u16).to_le_bytes());
+            for dependency in &entry.dependencies {
+                push_string(&mut out, &dependency.name);
+                push_string(&mut out, &dependency.op);
+                push_string(&mut out, &dependency.version);
+            }
         }
         out
     }
@@ -231,7 +444,7 @@ impl ModManifestAck {
     }
 
     pub fn to_packet(self) -> Packet {
-        let mut data = Vec::with_capacity(15);
+        let mut data = Vec::with_capacity(14);
         data.push(self.status as u8);
         data.extend_from_slice(&self.game_id.to_le_bytes());
         data.extend_from_slice(&self.expected_hash.to_le_bytes());
@@ -240,17 +453,32 @@ impl ModManifestAck {
     }
 }
 
+fn normalize_hash(hash: u64) -> u64 {
+    if hash == 0 { 1 } else { hash }
+}
+
 fn compute_hash(entries: &[ModEntry]) -> u64 {
     let mut hash = FNV_OFFSET;
     for entry in entries {
-        hash_u16(&mut hash, entry.name.len() as u16);
-        hash_bytes(&mut hash, entry.name.as_bytes());
-        hash_u16(&mut hash, entry.version.len() as u16);
-        hash_bytes(&mut hash, entry.version.as_bytes());
-        hash_u64(&mut hash, entry.content_hash);
+        hash_string(&mut hash, &entry.name);
+        hash_string(&mut hash, &entry.version);
+        hash_u64(&mut hash, entry.package_hash);
         hash_u8(&mut hash, entry.flags);
+        hash_u16(&mut hash, entry.requires.len() as u16);
+        for capability in &entry.requires {
+            hash_string(&mut hash, capability);
+        }
+        hash_u16(&mut hash, entry.dependencies.len() as u16);
+        for dependency in &entry.dependencies {
+            hash_string(&mut hash, &dependency.normalized());
+        }
     }
-    hash
+    normalize_hash(hash)
+}
+
+fn push_string(out: &mut Vec<u8>, value: &str) {
+    out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    out.extend_from_slice(value.as_bytes());
 }
 
 fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
@@ -270,6 +498,20 @@ fn hash_u16(hash: &mut u64, value: u16) {
 
 fn hash_u64(hash: &mut u64, value: u64) {
     hash_bytes(hash, &value.to_le_bytes());
+}
+
+fn hash_string(hash: &mut u64, value: &str) {
+    hash_u16(hash, value.len() as u16);
+    hash_bytes(hash, value.as_bytes());
+}
+
+fn read_string(cursor: &mut Cursor<'_>, max: usize) -> Option<String> {
+    let len = cursor.u16()? as usize;
+    if len > max {
+        return None;
+    }
+    let bytes = cursor.bytes(len)?;
+    std::str::from_utf8(bytes).ok().map(ToOwned::to_owned)
 }
 
 struct Cursor<'a> {
@@ -323,7 +565,9 @@ mod tests {
         ModManifest::new(
             42,
             vec![
-                ModEntry::new("example:snake", "1.0.0", 0x1111, 1),
+                ModEntry::new("example:snake", "1.0.0", 0x1111, 1)
+                    .with_requires(vec!["VANGERS-MODS/2".to_owned()])
+                    .with_dependencies(vec![ModDependency::new("base", ">=", "6")]),
                 ModEntry::new("base", "6", 0x2222, 0),
             ],
         )
@@ -337,17 +581,35 @@ mod tests {
         assert!(parsed.same_content(&manifest));
         assert_eq!(parsed.entries[0].name, "base");
         assert_eq!(parsed.entries[1].name, "example:snake");
+        assert_eq!(parsed.entries[1].requires, vec!["VANGERS-MODS/2"]);
+        assert_eq!(parsed.entries[1].dependencies[0].normalized(), "base >= 6");
     }
 
     #[test]
     fn hash_is_order_independent() {
         let a = ModManifest::new(
             1,
-            vec![ModEntry::new("b", "1", 2, 0), ModEntry::new("a", "1", 1, 0)],
+            vec![
+                ModEntry::new("b", "1", 2, 0),
+                ModEntry::new("a", "1", 1, 0)
+                    .with_requires(vec!["z".to_owned(), "a".to_owned()])
+                    .with_dependencies(vec![
+                        ModDependency::new("z", "=", "1"),
+                        ModDependency::new("a", ">=", "2"),
+                    ]),
+            ],
         );
         let b = ModManifest::new(
             1,
-            vec![ModEntry::new("a", "1", 1, 0), ModEntry::new("b", "1", 2, 0)],
+            vec![
+                ModEntry::new("a", "1", 1, 0)
+                    .with_requires(vec!["a".to_owned(), "z".to_owned()])
+                    .with_dependencies(vec![
+                        ModDependency::new("a", ">=", "2"),
+                        ModDependency::new("z", "=", "1"),
+                    ]),
+                ModEntry::new("b", "1", 2, 0),
+            ],
         );
         assert_eq!(a.hash, b.hash);
         assert_eq!(a.entries, b.entries);
@@ -362,6 +624,17 @@ mod tests {
     }
 
     #[test]
+    fn rejects_v1_payload() {
+        let bytes = sample().to_bytes();
+        let mut legacy = bytes.clone();
+        legacy[0..2].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            ModManifest::from_bytes(&legacy),
+            Err(ModManifestError::UnsupportedVersion(1))
+        );
+    }
+
+    #[test]
     fn rejects_truncated_and_trailing_payloads() {
         let bytes = sample().to_bytes();
         let mut truncated = bytes.clone();
@@ -369,6 +642,8 @@ mod tests {
         assert!(matches!(
             ModManifest::from_bytes(&truncated),
             Err(ModManifestError::TruncatedEntry(_))
+                | Err(ModManifestError::MalformedRequires { .. })
+                | Err(ModManifestError::MalformedDependency { .. })
         ));
         let mut trailing = bytes;
         trailing.push(0);
@@ -376,6 +651,15 @@ mod tests {
             ModManifest::from_bytes(&trailing),
             Err(ModManifestError::TrailingBytes(1))
         ));
+    }
+
+    #[test]
+    fn mismatch_detail_names_the_mod_and_field() {
+        let server = ModManifest::new(1, vec![ModEntry::new("example:snake", "1.0.0", 0x1111, 0)]);
+        let client = ModManifest::new(1, vec![ModEntry::new("example:snake", "1.0.0", 0x2222, 0)]);
+        let detail = server.mismatch_detail(&client).unwrap();
+        assert!(detail.contains("example:snake"), "{detail}");
+        assert!(detail.contains("package_hash"), "{detail}");
     }
 
     #[test]

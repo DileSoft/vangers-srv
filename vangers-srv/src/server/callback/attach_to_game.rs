@@ -16,10 +16,15 @@ pub enum AttachToGameError {
     IdEmpty,
     #[error("game have no free player slots")]
     Full(u32),
-    #[error("game `{0}` uses a different mod manifest")]
-    ModManifestMismatch(u32),
-    #[error("game `{0}` uses a different entity type registry")]
-    EntityTypeMismatch(u32),
+    #[error("client `{client_id}` is missing required capability `{capability}`")]
+    CapabilityMissing {
+        client_id: ClientID,
+        capability: &'static str,
+    },
+    #[error("game `{game_id}` uses a different mod manifest: {detail}")]
+    ModManifestMismatch { game_id: u32, detail: String },
+    #[error("game `{game_id}` uses a different object type registry: {detail}")]
+    EntityTypeMismatch { game_id: u32, detail: String },
 }
 
 #[allow(non_camel_case_types)]
@@ -44,17 +49,44 @@ impl OnUpdate_AttachToGame for Server {
 
         let requested_game_id = slice_le_to_i32(&packet.data);
         let is_new_game = requested_game_id == 0;
-        let client_manifest = self
-            .clients
-            .iter()
-            .find(|client| client.id == client_id)
-            .map(|client| client.mod_manifest.clone())
-            .unwrap_or_default();
-        let client_entity_types = self
-            .clients
-            .iter()
-            .find(|client| client.id == client_id)
-            .and_then(|client| client.pending_entity_types.clone());
+        let Some(client) = self.clients.iter().find(|client| client.id == client_id) else {
+            return Err(AttachToGameError::CapabilityMissing {
+                client_id,
+                capability: "connected client",
+            }
+            .into());
+        };
+        let supports_mods = client.supports_mods;
+        let supports_objects = client.supports_objects;
+        let supports_game_config = client.supports_game_config;
+        let client_manifest = client.mod_manifest.clone();
+        let client_entity_types = client.pending_entity_types.clone();
+        let types_non_empty = client_entity_types
+            .as_ref()
+            .map(|registry| !registry.is_empty())
+            .unwrap_or(false);
+
+        if !client_manifest.is_empty() && !supports_mods {
+            return Err(AttachToGameError::CapabilityMissing {
+                client_id,
+                capability: "VANGERS-MODS/2",
+            }
+            .into());
+        }
+        if types_non_empty && !supports_objects {
+            return Err(AttachToGameError::CapabilityMissing {
+                client_id,
+                capability: "VANGERS-OBJECTS/4",
+            }
+            .into());
+        }
+        if (!client_manifest.is_empty() || types_non_empty) && !supports_game_config {
+            return Err(AttachToGameError::CapabilityMissing {
+                client_id,
+                capability: "VANGERS-GAMECONFIG/4",
+            }
+            .into());
+        }
 
         let gmid = match requested_game_id {
             0 => {
@@ -74,8 +106,48 @@ impl OnUpdate_AttachToGame for Server {
             game.mod_manifest = client_manifest;
             game.entity_types = client_entity_types;
         } else {
+            let game_needs_mods = !game.mod_manifest.is_empty();
+            let game_needs_objects = game
+                .entity_types
+                .as_ref()
+                .map(|registry| !registry.is_empty())
+                .unwrap_or(false);
+            let game_needs_config = game
+                .game_config
+                .as_ref()
+                .map(|config| config.requires_mod_capability())
+                .unwrap_or(false);
+            if game_needs_mods && !supports_mods {
+                return Err(AttachToGameError::CapabilityMissing {
+                    client_id,
+                    capability: "VANGERS-MODS/2",
+                }
+                .into());
+            }
+            if game_needs_objects && !supports_objects {
+                return Err(AttachToGameError::CapabilityMissing {
+                    client_id,
+                    capability: "VANGERS-OBJECTS/4",
+                }
+                .into());
+            }
+            if game_needs_config && !supports_game_config {
+                return Err(AttachToGameError::CapabilityMissing {
+                    client_id,
+                    capability: "VANGERS-GAMECONFIG/4",
+                }
+                .into());
+            }
             if !game.mod_manifest.same_content(&client_manifest) {
-                return Err(AttachToGameError::ModManifestMismatch(game.id).into());
+                let detail = game
+                    .mod_manifest
+                    .mismatch_detail(&client_manifest)
+                    .unwrap_or_else(|| "manifest content differs".to_owned());
+                return Err(AttachToGameError::ModManifestMismatch {
+                    game_id: game.id,
+                    detail,
+                }
+                .into());
             }
             let same_types = match (&game.entity_types, &client_entity_types) {
                 (Some(current), Some(offered)) => current.same_content(offered),
@@ -84,7 +156,25 @@ impl OnUpdate_AttachToGame for Server {
                 (None, None) => true,
             };
             if !same_types {
-                return Err(AttachToGameError::EntityTypeMismatch(game.id).into());
+                let detail = match (&game.entity_types, &client_entity_types) {
+                    (Some(current), Some(offered)) => current
+                        .mismatch_detail(offered)
+                        .unwrap_or_else(|| "object type registry content differs".to_owned()),
+                    (Some(current), None) => format!(
+                        "server expects {} object types, client did not send a registry",
+                        current.len()
+                    ),
+                    (None, Some(offered)) => format!(
+                        "server expects an empty registry, client sent {} object types",
+                        offered.len()
+                    ),
+                    (None, None) => "object type registry differs".to_owned(),
+                };
+                return Err(AttachToGameError::EntityTypeMismatch {
+                    game_id: game.id,
+                    detail,
+                }
+                .into());
             }
         }
 
@@ -108,18 +198,12 @@ impl OnUpdate_AttachToGame for Server {
                         offsets[index] = (id & 0xFFFF) as u16;
                     }
                 }
-                // it is possible to use `mem::transmute` or `byteorder` crate instead of creating new `Vec`
                 offsets
                     .iter()
                     .flat_map(|&o| if o != 0 { o + 1 } else { o }.to_le_bytes().to_vec())
                     .collect::<Vec<_>>()
             };
 
-            // Game(4)
-            // Configured(1) = 1 or 0
-            // GameBirthTime(4)
-            // Client_ID (player_id in rust)(1)
-            // object_ID_offsets[16](short)
             std::iter::empty()
                 .chain(&game.id.to_le_bytes())
                 .chain(&(if game.is_configured() { 1u8 } else { 0u8 }).to_le_bytes())
@@ -159,10 +243,26 @@ impl OnUpdate_AttachToGame for Server {
 mod tests {
     use super::*;
     use crate::game::Game;
+    use crate::mod_entity::{
+        EntityType, EntityTypeRegistry, Visibility, compute_object_type_content_hash,
+    };
     use crate::mod_manifest::{ModEntry, ModManifest};
 
-    fn manifest(name: &str, version: &str, content_hash: u64) -> ModManifest {
-        ModManifest::new(0, vec![ModEntry::new(name, version, content_hash, 0)])
+    fn manifest(name: &str, version: &str, package_hash: u64) -> ModManifest {
+        ModManifest::new(0, vec![ModEntry::new(name, version, package_hash, 0)])
+    }
+
+    fn types(name: &str) -> EntityTypeRegistry {
+        let mut entity_type = EntityType {
+            name: name.to_owned(),
+            version: 1,
+            visible_to: Visibility::SameWorld,
+            team: None,
+            content_hash: 0,
+            properties: Vec::new(),
+        };
+        entity_type.content_hash = compute_object_type_content_hash(&entity_type);
+        EntityTypeRegistry::seal(vec![entity_type]).unwrap()
     }
 
     #[test]
@@ -184,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_game_rejects_a_different_manifest() {
+    fn existing_game_rejects_a_different_manifest_with_named_detail() {
         let mut srv = Server::new(Default::default());
         let mut client = crate::client::test_client_with_id(5);
         client.mod_manifest = manifest("example:snake", "2.0.0", 8);
@@ -196,10 +296,68 @@ mod tests {
 
         let packet = Packet::new(Action::ATTACH_TO_GAME, &1i32.to_le_bytes());
         let error = srv.attach_to_game(&packet, 5).unwrap_err();
+        match error {
+            OnUpdateError::AttachToGameError(AttachToGameError::ModManifestMismatch {
+                game_id,
+                detail,
+            }) => {
+                assert_eq!(game_id, 1);
+                assert!(detail.contains("example:snake"), "{detail}");
+                assert!(detail.contains("version"), "{detail}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(srv.get_game_by_clientid(5).is_none());
+    }
+
+    #[test]
+    fn rejects_old_capability_client_for_modded_game() {
+        let mut srv = Server::new(Default::default());
+        let mut client = crate::client::test_client_with_id(5);
+        client.supports_mods = false;
+        client.supports_objects = false;
+        client.supports_game_config = false;
+        srv.clients.push(client);
+        let mut game = Game::new(1);
+        game.mod_manifest = manifest("example:snake", "1.0.0", 7);
+        game.entity_types = Some(types("example:beacon"));
+        srv.games.insert(1, game);
+
+        let packet = Packet::new(Action::ATTACH_TO_GAME, &1i32.to_le_bytes());
+        let error = srv.attach_to_game(&packet, 5).unwrap_err();
         assert!(matches!(
             error,
-            OnUpdateError::AttachToGameError(AttachToGameError::ModManifestMismatch(1))
+            OnUpdateError::AttachToGameError(AttachToGameError::CapabilityMissing {
+                capability: "VANGERS-MODS/2",
+                ..
+            })
         ));
         assert!(srv.get_game_by_clientid(5).is_none());
+    }
+
+    #[test]
+    fn rejects_mismatched_object_registry_with_named_type() {
+        let mut srv = Server::new(Default::default());
+        let mut client = crate::client::test_client_with_id(5);
+        client.pending_entity_types = Some(types("example:beacon"));
+        srv.clients.push(client);
+        let mut game = Game::new(1);
+        game.entity_types = Some(types("example:other"));
+        srv.games.insert(1, game);
+
+        let packet = Packet::new(Action::ATTACH_TO_GAME, &1i32.to_le_bytes());
+        let error = srv.attach_to_game(&packet, 5).unwrap_err();
+        match error {
+            OnUpdateError::AttachToGameError(AttachToGameError::EntityTypeMismatch {
+                detail,
+                ..
+            }) => {
+                assert!(
+                    detail.contains("example:beacon") || detail.contains("example:other"),
+                    "{detail}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

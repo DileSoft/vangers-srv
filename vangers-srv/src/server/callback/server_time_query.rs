@@ -21,28 +21,27 @@ impl OnUpdate_ServerTimeQuery for Server {
         client_id: ClientID,
     ) -> Result<OnUpdateOk, OnUpdateError> {
         let mut data = (self.uptime() * 256).to_le_bytes().to_vec();
-        let (wants_utf8, wants_mods, wants_game_config, wants_entities) =
-            requested_capabilities(&packet.data);
+        let requested = requested_capabilities(&packet.data);
         if self.get_game_by_clientid(client_id).is_none() {
             if let Some(client) = self
                 .clients
                 .iter_mut()
                 .find(|client| client.id == client_id)
             {
-                if wants_utf8 {
+                if requested.utf8 {
                     client.unicode_text = true;
                     data.extend_from_slice(crate::network_text::CAPABILITY);
                 }
-                if wants_mods {
+                if requested.mods {
                     client.supports_mods = true;
                     data.extend_from_slice(crate::mod_manifest::CAPABILITY);
                 }
-                if wants_game_config {
+                if requested.game_config {
                     client.supports_game_config = true;
                     data.extend_from_slice(crate::game_config::CAPABILITY);
                 }
-                if wants_entities {
-                    client.supports_entities = true;
+                if requested.objects {
+                    client.supports_objects = true;
                     data.extend_from_slice(crate::mod_entity::codec::CAPABILITY);
                 }
             }
@@ -55,57 +54,83 @@ impl OnUpdate_ServerTimeQuery for Server {
     }
 }
 
-fn requested_capabilities(data: &[u8]) -> (bool, bool, bool, bool) {
-    let mut utf8 = false;
-    let mut mods = false;
-    let mut game_config = false;
-    let mut entities = false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RequestedCapabilities {
+    utf8: bool,
+    mods: bool,
+    game_config: bool,
+    objects: bool,
+}
+
+fn requested_capabilities(data: &[u8]) -> RequestedCapabilities {
+    let mut result = RequestedCapabilities {
+        utf8: false,
+        mods: false,
+        game_config: false,
+        objects: false,
+    };
     for capability in data.split(|byte| *byte == b',') {
         if capability == crate::network_text::CAPABILITY {
-            utf8 = true;
+            result.utf8 = true;
         } else if capability == crate::mod_manifest::CAPABILITY {
-            mods = true;
+            result.mods = true;
         } else if capability == crate::game_config::CAPABILITY {
-            game_config = true;
+            result.game_config = true;
         } else if capability == crate::mod_entity::codec::CAPABILITY {
-            entities = true;
+            result.objects = true;
         }
     }
-    (utf8, mods, game_config, entities)
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn flags(utf8: bool, mods: bool, game_config: bool, objects: bool) -> RequestedCapabilities {
+        RequestedCapabilities {
+            utf8,
+            mods,
+            game_config,
+            objects,
+        }
+    }
+
     #[test]
     fn capability_list_is_parsed_exactly() {
-        assert_eq!(requested_capabilities(b""), (false, false, false, false));
+        assert_eq!(
+            requested_capabilities(b""),
+            flags(false, false, false, false)
+        );
         assert_eq!(
             requested_capabilities(crate::network_text::CAPABILITY),
-            (true, false, false, false)
+            flags(true, false, false, false)
         );
         assert_eq!(
             requested_capabilities(crate::mod_manifest::CAPABILITY),
-            (false, true, false, false)
+            flags(false, true, false, false)
         );
         assert_eq!(
             requested_capabilities(crate::game_config::CAPABILITY),
-            (false, false, true, false)
+            flags(false, false, true, false)
         );
         assert_eq!(
             requested_capabilities(crate::mod_entity::codec::CAPABILITY),
-            (false, false, false, true)
+            flags(false, false, false, true)
         );
         assert_eq!(
             requested_capabilities(
-                b"VANGERS-UTF8/1,VANGERS-MODS/1,VANGERS-GAMECONFIG/3,VANGERS-ENTITIES/3"
+                b"VANGERS-UTF8/1,VANGERS-MODS/2,VANGERS-GAMECONFIG/4,VANGERS-OBJECTS/4"
             ),
-            (true, true, true, true)
+            flags(true, true, true, true)
         );
         assert_eq!(
             requested_capabilities(b"VANGERS-MODS/10"),
-            (false, false, false, false)
+            flags(false, false, false, false)
+        );
+        assert_eq!(
+            requested_capabilities(b"VANGERS-MODS/2,VANGERS-OBJECTS/3"),
+            flags(false, true, false, false)
         );
     }
 }

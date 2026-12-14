@@ -1,3 +1,5 @@
+use ::tracing::warn;
+
 use crate::Server;
 use crate::client::ClientID;
 use crate::mod_entity::codec::{self, EntityTypeAck};
@@ -12,6 +14,8 @@ pub enum EntityTypesError {
     ClientNotFound(ClientID),
     #[error("client `{0}` is already in a game")]
     InGame(ClientID),
+    #[error("client `{0}` does not support VANGERS-OBJECTS/4")]
+    CapabilityMissing(ClientID),
     #[error("entity type registry payload is malformed: {0}")]
     Malformed(String),
 }
@@ -32,31 +36,32 @@ impl OnUpdate_EntityTypes for Server {
         packet: &Packet,
         client_id: ClientID,
     ) -> Result<OnUpdateOk, OnUpdateError> {
-        if packet.data.len() < 4 {
-            return Ok(OnUpdateOk::Response(Packet::new(
+        let rejected = |message: &str| {
+            warn!(client_id, "rejected object type registry: {message}");
+            OnUpdateOk::Response(Packet::new(
                 Action::ENTITY_TYPES_ACK,
                 &codec::serialize_type_ack(EntityTypeAck {
                     status: 2,
                     count: 0,
                     hash: 0,
                 }),
-            )));
+            ))
+        };
+        if packet.data.len() < 4 {
+            return Ok(rejected("payload is too small"));
         }
         let game_id = slice_le_to_i32(&packet.data[..4]) as u32;
         let registry = match codec::parse_types(&packet.data[4..]) {
             Ok(registry) => registry,
-            Err(error) => {
-                return Ok(OnUpdateOk::Response(Packet::new(
-                    Action::ENTITY_TYPES_ACK,
-                    &codec::serialize_type_ack(EntityTypeAck {
-                        status: 2,
-                        count: 0,
-                        hash: 0,
-                    }),
-                )));
-            }
+            Err(error) => return Ok(rejected(&error.to_string())),
         };
 
+        let Some(client) = self.clients.iter().find(|client| client.id == client_id) else {
+            return Err(EntityTypesError::ClientNotFound(client_id).into());
+        };
+        if !client.supports_objects {
+            return Err(EntityTypesError::CapabilityMissing(client_id).into());
+        }
         if self.get_game_by_clientid(client_id).is_some() {
             return Err(EntityTypesError::InGame(client_id).into());
         }
@@ -100,17 +105,26 @@ impl OnUpdate_EntityTypes for Server {
 mod tests {
     use super::*;
     use crate::game::Game;
-    use crate::mod_entity::{EntityType, EntityTypeRegistry};
+    use crate::mod_entity::{
+        EntityFieldSchema, EntityFieldType, EntityType, EntityTypeRegistry, Visibility,
+        compute_object_type_content_hash,
+    };
+
+    fn make_type(name: &str, properties: Vec<EntityFieldSchema>) -> EntityType {
+        let mut entity_type = EntityType {
+            name: name.to_owned(),
+            version: 1,
+            visible_to: Visibility::SameWorld,
+            team: None,
+            content_hash: 0,
+            properties,
+        };
+        entity_type.content_hash = compute_object_type_content_hash(&entity_type);
+        entity_type
+    }
 
     fn registry() -> EntityTypeRegistry {
-        EntityTypeRegistry::seal(vec![EntityType {
-            name: "example:beacon".to_owned(),
-            version: 1,
-            flags: 0,
-            content_hash: 0,
-            state_schema: Vec::new(),
-        }])
-        .unwrap()
+        EntityTypeRegistry::seal(vec![make_type("example:beacon", Vec::new())]).unwrap()
     }
 
     #[test]
@@ -146,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_changed_state_schema_for_the_same_type() {
+    fn rejects_a_changed_schema_for_the_same_type() {
         let mut srv = Server::new(Default::default());
         let client_id = 7;
         srv.clients
@@ -155,21 +169,18 @@ mod tests {
         game.entity_types = Some(registry());
         srv.games.insert(1, game);
 
-        let changed = EntityTypeRegistry::seal(vec![EntityType {
-            name: "example:beacon".to_owned(),
-            version: 1,
-            flags: 0,
-            content_hash: 0,
-            state_schema: vec![crate::mod_entity::EntityFieldSchema {
+        let changed = EntityTypeRegistry::seal(vec![make_type(
+            "example:beacon",
+            vec![EntityFieldSchema {
                 name: "state".to_owned(),
-                field_type: crate::mod_entity::EntityFieldType::Int,
+                field_type: EntityFieldType::Int,
                 min_value: 0,
                 max_value: 2,
                 max_text: 256,
                 required: false,
                 opaque: false,
             }],
-        }])
+        )])
         .unwrap();
         assert_ne!(changed.hash(), registry().hash());
 
@@ -194,16 +205,8 @@ mod tests {
         srv.clients
             .push(crate::client::test_client_with_id(client_id));
         let mut game = Game::new(1);
-        game.entity_types = Some(
-            EntityTypeRegistry::seal(vec![EntityType {
-                name: "example:other".to_owned(),
-                version: 1,
-                flags: 0,
-                content_hash: 0,
-                state_schema: Vec::new(),
-            }])
-            .unwrap(),
-        );
+        game.entity_types =
+            Some(EntityTypeRegistry::seal(vec![make_type("example:other", Vec::new())]).unwrap());
         srv.games.insert(1, game);
 
         let mut data = 1u32.to_le_bytes().to_vec();
@@ -218,5 +221,24 @@ mod tests {
             }
             other => panic!("unexpected response: {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_a_client_without_the_objects_capability() {
+        let mut srv = Server::new(Default::default());
+        let client_id = 7;
+        let mut client = crate::client::test_client_with_id(client_id);
+        client.supports_objects = false;
+        srv.clients.push(client);
+
+        let mut data = 0u32.to_le_bytes().to_vec();
+        data.extend_from_slice(&codec::serialize_types(&registry()));
+        let error = srv
+            .entity_types(&Packet::new(Action::ENTITY_TYPES, &data), client_id)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            OnUpdateError::EntityTypesError(EntityTypesError::CapabilityMissing(7))
+        ));
     }
 }

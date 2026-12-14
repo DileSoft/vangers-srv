@@ -84,20 +84,46 @@ impl OnUpdate_CloseSocket for Server {
         }
 
         // Clean up state owned by the leaving player, but keep host/shared
-        // entities such as checkpoints that the remaining race still needs.
-        let authority = game.authority.clone();
+        // objects such as checkpoints that the remaining race still needs.
+        // The active mode's slot delete access decides: owner-owned objects
+        // are removed, host/everyone objects survive host migration.
+        let entity_types = game.entity_types.clone();
+        let game_config = game.game_config.clone();
         let removed_entities = game
             .mod_entities
             .owned_by(player_bind_id)
             .into_iter()
             .filter(|entity| {
-                let role = authority.role_from_state(&entity.state);
-                authority.rule(role).delete == crate::game_config::Authority::SelfOnly
+                let type_name = entity_types
+                    .as_ref()
+                    .and_then(|types| types.get(entity.type_symbol))
+                    .map(|entity_type| entity_type.name.as_str());
+                match (&game_config, type_name) {
+                    (Some(config), Some(type_name)) => {
+                        config
+                            .effective_access(type_name, crate::game_config::GameOperation::Delete)
+                            == crate::game_config::Access::Owner
+                    }
+                    _ => true,
+                }
             })
             .collect::<Vec<_>>();
         for entity in &removed_entities {
             game.mod_entities.delete(entity.id);
         }
+        // The replacement host restores durable state from replicated objects:
+        // send it a snapshot of every object visible to its station.
+        let host_snapshot_packets = match host_changed {
+            Some((new_host, bind)) => {
+                let world = game
+                    .get_player(new_host)
+                    .and_then(|player| player.world.as_ref())
+                    .map(|world| world.borrow().id)
+                    .unwrap_or(0);
+                super::set_world::entity_snapshot_packets(game, u16::from(world), bind)
+            }
+            None => Vec::new(),
+        };
         let notify_anchor = game.players.first().map(|player| player.client_id);
 
         // TODO: recalc game ratings
@@ -112,6 +138,9 @@ impl OnUpdate_CloseSocket for Server {
         // may need to create mode entities that the old host never created.
         if let Some((new_host, bind)) = host_changed {
             self.notify_all(new_host, &Packet::new(Action::HOST_CHANGED, &[bind]));
+            for packet in &host_snapshot_packets {
+                self.notify_player(new_host, packet);
+            }
         }
         if let Some(anchor) = notify_anchor {
             for entity in removed_entities {
@@ -203,10 +232,119 @@ mod tests {
     }
 
     #[test]
-    fn close_socket_cleans_self_entities_but_keeps_host_checkpoints() {
+    fn close_socket_sends_host_changed_and_object_snapshot_to_new_host() {
         use crate::client::test_client_with_queue;
-        use crate::game_config::{FieldValue, GameConfig, GameConfigField};
-        use crate::mod_entity::{EntityType, EntityTypeRegistry};
+        use crate::game_config::{
+            Access, GameConfig, GameConfigAccess, GameConfigSettingSchema, GameConfigSettingValue,
+            GameConfigSlot,
+        };
+        use crate::mod_entity::{
+            EntityType, EntityTypeRegistry, Visibility, codec, compute_object_type_content_hash,
+        };
+
+        let mut srv = Server::new(Default::default());
+        let host_client_id: ClientID = 11;
+        let other_client_id: ClientID = 22;
+        let (host, _host_rx) = test_client_with_queue(host_client_id, 32);
+        let (other, mut other_rx) = test_client_with_queue(other_client_id, 32);
+        srv.clients.push(host);
+        srv.clients.push(other);
+
+        let mut game = Game::new(1);
+        game.attach_player(Player::new(host_client_id));
+        let other_bind = game.attach_player(Player::new(other_client_id)).unwrap();
+        let world = Rc::new(RefCell::new(World::new(3, 1000)));
+        game.worlds.push(Rc::clone(&world));
+        game.place_player(host_client_id, &world.borrow());
+        game.place_player(other_client_id, &world.borrow());
+        let mut entity_type = EntityType {
+            name: "example:checkpoint".to_owned(),
+            version: 1,
+            visible_to: Visibility::SameWorld,
+            team: None,
+            content_hash: 0,
+            properties: Vec::new(),
+        };
+        entity_type.content_hash = compute_object_type_content_hash(&entity_type);
+        let types = EntityTypeRegistry::seal(vec![entity_type]).unwrap();
+        game.entity_types = Some(types.clone());
+        game.game_config = Some(GameConfig {
+            mode_name: "example:mine".to_owned(),
+            mode_version: 1,
+            slots: vec![GameConfigSlot {
+                slot: "checkpoint".to_owned(),
+                object_name: "example:checkpoint".to_owned(),
+            }],
+            access: vec![GameConfigAccess::uniform("checkpoint", Access::Host)],
+            default_access: Access::Owner,
+            settings_schema: vec![GameConfigSettingSchema {
+                name: "count".to_owned(),
+                field_type: 1,
+                min_value: 0,
+                max_value: 10,
+                max_text: 256,
+            }],
+            settings_values: vec![GameConfigSettingValue {
+                name: "count".to_owned(),
+                field_type: 1,
+                int_value: 1,
+                text_value: String::new(),
+            }],
+            mod_schema_hash: 1,
+            behavior_hash: 2,
+            rules_hash: 0,
+        });
+        let checkpoint = game
+            .mod_entities
+            .create_sequenced(
+                &types,
+                1,
+                0,
+                1,
+                1,
+                3,
+                4,
+                5,
+                8,
+                Visibility::SameWorld,
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        game.host_client_id = Some(host_client_id);
+        srv.games.insert(1, game);
+
+        srv.close_socket(&Packet::new(Action::CLOSE_SOCKET, &[]), host_client_id)
+            .unwrap();
+
+        let mut changed = None;
+        let mut snapshots = Vec::new();
+        while let Ok(bytes) = other_rx.try_recv() {
+            if bytes.len() >= 4 && bytes[2] == Action::HOST_CHANGED as u8 {
+                changed = Some(bytes[3]);
+            } else if bytes.len() >= 3 && bytes[2] == Action::ENTITY_SNAPSHOT as u8 {
+                snapshots.push(codec::parse_entity(&bytes[3..]).unwrap());
+            }
+        }
+        assert_eq!(changed, Some(other_bind));
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].id, checkpoint);
+        assert_eq!(
+            srv.games.get(&1).unwrap().host_client_id,
+            Some(other_client_id)
+        );
+    }
+
+    #[test]
+    fn close_socket_cleans_owner_objects_but_keeps_host_checkpoints() {
+        use crate::client::test_client_with_queue;
+        use crate::game_config::{
+            Access, GameConfig, GameConfigAccess, GameConfigSettingSchema, GameConfigSettingValue,
+            GameConfigSlot,
+        };
+        use crate::mod_entity::{
+            EntityType, EntityTypeRegistry, Visibility, compute_object_type_content_hash,
+        };
 
         let mut srv = Server::new(Default::default());
         let leaving_client_id: ClientID = 11;
@@ -224,47 +362,78 @@ mod tests {
         game.place_player(leaving_client_id, &world.borrow());
         game.place_player(other_client_id, &world.borrow());
 
-        let text = |name: &str, value: &str| GameConfigField {
-            name: name.to_owned(),
-            value: FieldValue::Text(value.to_owned()),
-        };
-        let mut config = GameConfig {
+        let config = GameConfig {
             mode_name: "example:test".to_owned(),
             mode_version: 1,
-            rng_seed: 0,
-            rules_hash: 0,
-            fields: vec![
-                text("authority", "self"),
-                text("authority.role_field", "role"),
-                text("authority.checkpoint.delete", "host"),
+            slots: vec![
+                GameConfigSlot {
+                    slot: "checkpoint".to_owned(),
+                    object_name: "example:checkpoint".to_owned(),
+                },
+                GameConfigSlot {
+                    slot: "progress".to_owned(),
+                    object_name: "example:progress".to_owned(),
+                },
             ],
+            access: vec![
+                GameConfigAccess::uniform("checkpoint", Access::Host),
+                GameConfigAccess::uniform("progress", Access::Owner),
+            ],
+            default_access: Access::Owner,
+            settings_schema: vec![GameConfigSettingSchema {
+                name: "count".to_owned(),
+                field_type: 1,
+                min_value: 0,
+                max_value: 10,
+                max_text: 256,
+            }],
+            settings_values: vec![GameConfigSettingValue {
+                name: "count".to_owned(),
+                field_type: 1,
+                int_value: 1,
+                text_value: String::new(),
+            }],
+            mod_schema_hash: 1,
+            behavior_hash: 2,
+            rules_hash: 0,
         };
-        config.recompute_hash();
-        game.authority = config.authority_policy().unwrap();
         game.game_config = Some(config);
 
-        let types = EntityTypeRegistry::seal(vec![EntityType {
-            name: "example:test".to_owned(),
-            version: 1,
-            flags: 0,
-            content_hash: 0,
-            state_schema: Vec::new(),
-        }])
+        let make_type = |name: &str| {
+            let mut entity_type = EntityType {
+                name: name.to_owned(),
+                version: 1,
+                visible_to: Visibility::SameWorld,
+                team: None,
+                content_hash: 0,
+                properties: Vec::new(),
+            };
+            entity_type.content_hash = compute_object_type_content_hash(&entity_type);
+            entity_type
+        };
+        let types = EntityTypeRegistry::seal(vec![
+            make_type("example:checkpoint"),
+            make_type("example:progress"),
+        ])
         .unwrap();
+        let progress_symbol = types.symbol("example:progress").unwrap();
+        let checkpoint_symbol = types.symbol("example:checkpoint").unwrap();
         game.entity_types = Some(types.clone());
         let progress = game
             .mod_entities
             .create_sequenced(
                 &types,
                 1,
-                0,
+                progress_symbol,
                 1,
                 leaving_bind,
                 3,
                 0,
                 0,
                 1,
-                vec![text("role", "progress")],
+                Visibility::SameWorld,
+                None,
+                Vec::new(),
             )
             .unwrap();
         let checkpoint = game
@@ -272,14 +441,16 @@ mod tests {
             .create_sequenced(
                 &types,
                 2,
-                0,
+                checkpoint_symbol,
                 1,
                 leaving_bind,
                 3,
                 0,
                 0,
                 16,
-                vec![text("role", "checkpoint")],
+                Visibility::SameWorld,
+                None,
+                Vec::new(),
             )
             .unwrap();
         game.host_client_id = Some(leaving_client_id);
@@ -291,11 +462,11 @@ mod tests {
         let game = srv.games.get(&1).unwrap();
         assert!(
             game.mod_entities.get(progress).is_none(),
-            "self-owned progress is removed"
+            "owner-delete progress is removed"
         );
         assert!(
             game.mod_entities.get(checkpoint).is_some(),
-            "host-owned checkpoint survives the owner leaving"
+            "host-delete checkpoint survives the owner leaving"
         );
 
         let mut removed = Vec::new();

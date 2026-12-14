@@ -137,6 +137,36 @@ pub enum OnUpdateOk {
     Complete,
 }
 
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+pub(super) fn object_rejected(
+    operation: u8,
+    client_seq: u32,
+    object_id: u64,
+    code: &str,
+    message: impl AsRef<str>,
+) -> OnUpdateOk {
+    let message = message.as_ref();
+    let rejection = crate::mod_entity::codec::ObjectRejection {
+        operation,
+        client_seq,
+        object_id,
+        code: truncate_utf8(code, 64).to_owned(),
+        message: truncate_utf8(message, 256).to_owned(),
+    };
+    let data = crate::mod_entity::codec::serialize_rejected(&rejection);
+    OnUpdateOk::Response(Packet::new(Action::OBJECT_REJECTED, &data))
+}
+
 pub(super) trait OnUpdate {
     fn on_update(&mut self, client_id: ClientID, packet: Packet);
 }

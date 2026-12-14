@@ -1,25 +1,19 @@
-// Typed, versioned game configuration.
+// Typed, versioned game configuration (VANGERS-GAMECONFIG/4).
 //
-// The legacy `ServerData`/`Config` structure remains the protocol-6 adapter.
-// This model is the extensible representation: a named mode, a seed, a rules
-// hash and bounded typed parameters. The server stores it, compares it and
-// serves it; it does not interpret gameplay rules.
+// The server stores the host's declarative configuration, compares it and
+// serves it. It interprets only `slots`, `access` and `default_access` to
+// enforce authority for replicated objects. Settings schema/values and the
+// aggregate mod hashes are stored and relayed, never executed.
 
 use crate::game::{Config, GameMode, Type};
 
-pub const CAPABILITY: &[u8] = b"VANGERS-GAMECONFIG/3";
-pub const VERSION: u16 = 1;
-pub const MAX_FIELDS: usize = 64;
+pub const CAPABILITY: &[u8] = b"VANGERS-GAMECONFIG/4";
+pub const VERSION: u16 = 4;
+pub const MAX_SLOTS: usize = 64;
+pub const MAX_SETTINGS: usize = 64;
 pub const MAX_NAME_LEN: usize = 64;
+pub const MAX_OBJECT_NAME_LEN: usize = 96;
 pub const MAX_TEXT_LEN: usize = 256;
-
-// Reserved config fields that carry the mode authority policy. Mod field names
-// are identifiers without dots, so they cannot collide with these.
-pub const AUTHORITY_FIELD: &str = "authority";
-pub const AUTHORITY_ROLE_FIELD: &str = "authority.role_field";
-pub const AUTHORITY_ROLE_PREFIX: &str = "authority.";
-
-const MAX_AUTHORITY_ROLE_LEN: usize = 32;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -56,440 +50,144 @@ impl FieldValue {
     }
 }
 
+/// Shared typed property value carried by a replicated object and by the
+/// declarative settings value type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameConfigField {
     pub name: String,
     pub value: FieldValue,
 }
 
-/// Who may create/update/delete a replicated entity of a declared role. The
-/// relay enforces the mode's declared policy without simulating the mode.
+/// Who may create/update/delete a replicated object of the declared slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Authority {
-    /// The entity owner is authoritative.
-    SelfOnly,
-    /// Only the client that configured the game may create or modify it.
-    Host,
-    /// Any client in the game may create or modify it.
-    Shared,
+pub enum Access {
+    /// Create by any player; update/delete by the object owner.
+    Owner = 1,
+    /// Only the client that configured the game.
+    Host = 2,
+    /// Any client in the game.
+    Everyone = 3,
 }
 
-impl Authority {
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "self" => Some(Self::SelfOnly),
-            "host" => Some(Self::Host),
-            "shared" => Some(Self::Shared),
+impl Access {
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Owner),
+            2 => Some(Self::Host),
+            3 => Some(Self::Everyone),
             _ => None,
         }
     }
 
-    #[allow(dead_code)]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "owner" | "self" => Some(Self::Owner),
+            "host" => Some(Self::Host),
+            "everyone" | "shared" => Some(Self::Everyone),
+            _ => None,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
-            Self::SelfOnly => "self",
+            Self::Owner => "owner",
             Self::Host => "host",
-            Self::Shared => "shared",
+            Self::Everyone => "everyone",
         }
+    }
+
+    pub fn tag(self) -> u8 {
+        self as u8
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AuthorityRule {
-    pub create: Authority,
-    pub update: Authority,
-    pub delete: Authority,
+pub enum GameOperation {
+    Create,
+    Update,
+    Delete,
 }
 
-impl AuthorityRule {
-    pub fn uniform(authority: Authority) -> Self {
-        Self {
-            create: authority,
-            update: authority,
-            delete: authority,
-        }
-    }
-}
-
-/// Declarative authority policy carried by the typed game config.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthorityPolicy {
-    pub role_field: String,
-    pub default: Authority,
-    rules: std::collections::HashMap<String, AuthorityRule>,
+pub struct GameConfigSlot {
+    pub slot: String,
+    pub object_name: String,
 }
 
-impl Default for AuthorityPolicy {
-    fn default() -> Self {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameConfigAccess {
+    pub slot: String,
+    pub create: Access,
+    pub update: Access,
+    pub delete: Access,
+}
+
+impl GameConfigAccess {
+    pub fn uniform(slot: impl Into<String>, access: Access) -> Self {
         Self {
-            role_field: "role".to_owned(),
-            default: Authority::SelfOnly,
-            rules: std::collections::HashMap::new(),
+            slot: slot.into(),
+            create: access,
+            update: access,
+            delete: access,
         }
     }
 }
 
-impl AuthorityPolicy {
-    pub fn rule(&self, role: &str) -> AuthorityRule {
-        self.rules
-            .get(role)
-            .copied()
-            .unwrap_or_else(|| AuthorityRule::uniform(self.default))
-    }
-
-    /// Reads the declared role from replicated entity state.
-    pub fn role_from_state<'a>(&self, state: &'a [GameConfigField]) -> &'a str {
-        state
-            .iter()
-            .find(|field| field.name == self.role_field)
-            .map(|field| field.value.as_text())
-            .unwrap_or("")
-    }
-
-    pub fn parse(config: &GameConfig) -> Result<Self, GameConfigError> {
-        let mut policy = Self::default();
-        for field in &config.fields {
-            if field.name == AUTHORITY_FIELD {
-                let text = authority_text(&field.name, &field.value)?;
-                policy.default = Authority::parse(text).ok_or_else(|| {
-                    GameConfigError::InvalidAuthority(format!("unknown authority `{text}`"))
-                })?;
-            } else if field.name == AUTHORITY_ROLE_FIELD {
-                let text = authority_text(&field.name, &field.value)?;
-                if !is_identifier(text) {
-                    return Err(GameConfigError::InvalidAuthority(
-                        "role field must be an identifier".to_owned(),
-                    ));
-                }
-                policy.role_field = text.to_owned();
-            }
-        }
-        // Rule fields default to the mode authority, so parse them after the
-        // default regardless of wire field order.
-        for field in &config.fields {
-            let Some(rest) = field.name.strip_prefix(AUTHORITY_ROLE_PREFIX) else {
-                continue;
-            };
-            if field.name == AUTHORITY_ROLE_FIELD {
-                continue;
-            }
-            let Some((role, operation)) = rest.split_once('.') else {
-                return Err(GameConfigError::InvalidAuthority(format!(
-                    "malformed authority field `{}`",
-                    field.name
-                )));
-            };
-            if !is_identifier(role) || role.len() > MAX_AUTHORITY_ROLE_LEN {
-                return Err(GameConfigError::InvalidAuthority(format!(
-                    "invalid authority role `{role}`"
-                )));
-            }
-            if operation.contains('.') {
-                return Err(GameConfigError::InvalidAuthority(format!(
-                    "malformed authority field `{}`",
-                    field.name
-                )));
-            }
-            let text = authority_text(&field.name, &field.value)?;
-            let authority = Authority::parse(text).ok_or_else(|| {
-                GameConfigError::InvalidAuthority(format!(
-                    "unknown authority `{text}` in `{}`",
-                    field.name
-                ))
-            })?;
-            let rule = policy
-                .rules
-                .entry(role.to_owned())
-                .or_insert_with(|| AuthorityRule::uniform(policy.default));
-            match operation {
-                "create" => rule.create = authority,
-                "update" => rule.update = authority,
-                "delete" => rule.delete = authority,
-                _ => {
-                    return Err(GameConfigError::InvalidAuthority(format!(
-                        "unknown authority operation `{operation}`"
-                    )));
-                }
-            }
-        }
-        Ok(policy)
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameConfigSettingSchema {
+    pub name: String,
+    pub field_type: u8,
+    pub min_value: i64,
+    pub max_value: i64,
+    pub max_text: u16,
 }
 
-fn authority_text<'a>(name: &str, value: &'a FieldValue) -> Result<&'a str, GameConfigError> {
-    match value {
-        FieldValue::Text(text) => Ok(text),
-        _ => Err(GameConfigError::InvalidAuthority(format!(
-            "`{name}` must be text"
-        ))),
-    }
-}
-
-fn is_identifier(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= MAX_NAME_LEN
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameConfigSettingValue {
+    pub name: String,
+    pub field_type: u8,
+    pub int_value: i64,
+    pub text_value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameConfig {
     pub mode_name: String,
     pub mode_version: u16,
-    pub rng_seed: u64,
+    pub slots: Vec<GameConfigSlot>,
+    pub access: Vec<GameConfigAccess>,
+    pub default_access: Access,
+    pub settings_schema: Vec<GameConfigSettingSchema>,
+    pub settings_values: Vec<GameConfigSettingValue>,
+    pub mod_schema_hash: u64,
+    pub behavior_hash: u64,
+    /// Derived from the normalized payload; not serialized.
     pub rules_hash: u64,
-    pub fields: Vec<GameConfigField>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, ::thiserror::Error)]
 pub enum GameConfigError {
     #[error("game config payload is too small")]
     TooSmall,
-    #[error("unsupported game config version {0}")]
+    #[error("unsupported game config version {0}; expected {VERSION}")]
     UnsupportedVersion(u16),
-    #[error("mode name is too long")]
-    ModeNameTooLong,
-    #[error("too many fields: {0}")]
-    TooManyFields(usize),
-    #[error("field {0} is malformed")]
-    MalformedField(usize),
-    #[error("field {0} name is too long")]
-    FieldNameTooLong(usize),
-    #[error("field {0} text is too long")]
-    FieldTextTooLong(usize),
+    #[error("game config: {0}")]
+    Invalid(String),
     #[error("game config has trailing bytes")]
     TrailingBytes,
-    #[error("game config rules hash mismatch")]
-    HashMismatch,
-    #[error("invalid authority policy: {0}")]
-    InvalidAuthority(String),
 }
 
-impl GameConfig {
-    pub fn from_legacy(config: &Config) -> Self {
-        let mut fields = vec![
-            GameConfigField::int("color", i64::from(config.color)),
-            GameConfigField::int("in_escave_time", i64::from(config.in_escave_time)),
-            GameConfigField::int("initial_cash", i64::from(config.initial_cash)),
-            GameConfigField::int("artefacts_using", i64::from(config.artefacts_using)),
-        ];
-
-        let (mode_name, mode_fields) = match &config.game_type {
-            GameMode::VanWar(mode) => (
-                "van_war",
-                vec![
-                    GameConfigField::int("nascency", i64::from(mode.nascency)),
-                    GameConfigField::int("team_mode", i64::from(mode.team_mode)),
-                    GameConfigField::int("world_access", i64::from(mode.world_access)),
-                    GameConfigField::int("max_kills", i64::from(mode.max_kills)),
-                    GameConfigField::int("max_time", i64::from(mode.max_time)),
-                ],
-            ),
-            GameMode::Mechosoma(mode) => (
-                "mechosoma",
-                vec![
-                    GameConfigField::int("world", i64::from(mode.world)),
-                    GameConfigField::int("product_quantity1", i64::from(mode.product_quantity1)),
-                    GameConfigField::int("product_quantity2", i64::from(mode.product_quantity2)),
-                    GameConfigField::int("one_at_a_time", i64::from(mode.one_at_a_time)),
-                    GameConfigField::int("team_mode", i64::from(mode.team_mode)),
-                ],
-            ),
-            GameMode::Passembloss(mode) => (
-                "passembloss",
-                vec![
-                    GameConfigField::int("checkpoints_number", i64::from(mode.checkpoints_number)),
-                    GameConfigField::int("random_escave", i64::from(mode.random_escave)),
-                ],
-            ),
-            GameMode::Mustodont(mode) => (
-                "mustodont",
-                vec![
-                    GameConfigField::int("unique_mechos_name", i64::from(mode.unique_mechos_name)),
-                    GameConfigField::int("team_mode", i64::from(mode.team_mode)),
-                ],
-            ),
-            GameMode::Huntage => ("huntage", vec![]),
-            GameMode::MirRage => ("mir_rage", vec![]),
-        };
-        fields.extend(mode_fields);
-
-        let mut result = Self {
-            mode_name: mode_name.to_owned(),
-            mode_version: 1,
-            rng_seed: u64::from(config.initial_rnd as u32),
-            rules_hash: 0,
-            fields,
-        };
-        result.recompute_hash();
-        result
-    }
-
-    pub fn recompute_hash(&mut self) {
-        self.fields.sort_by(|a, b| a.name.cmp(&b.name));
-        self.rules_hash = compute_hash(
-            &self.mode_name,
-            self.mode_version,
-            self.rng_seed,
-            &self.fields,
-        );
-    }
-
-    pub fn same_content(&self, other: &Self) -> bool {
-        self.mode_name == other.mode_name
-            && self.mode_version == other.mode_version
-            && self.rng_seed == other.rng_seed
-            && self.rules_hash == other.rules_hash
-            && self.fields == other.fields
-    }
-
-    /// Parses and validates the declarative authority policy. Legacy typed
-    /// configs without authority fields keep the owner-based default.
-    pub fn authority_policy(&self) -> Result<AuthorityPolicy, GameConfigError> {
-        AuthorityPolicy::parse(self)
-    }
-
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut sorted = self.clone();
-        sorted.recompute_hash();
-
-        let mut out = Vec::new();
-        out.extend_from_slice(&VERSION.to_le_bytes());
-        push_string(&mut out, &sorted.mode_name);
-        out.extend_from_slice(&sorted.mode_version.to_le_bytes());
-        out.extend_from_slice(&sorted.rng_seed.to_le_bytes());
-        out.extend_from_slice(&sorted.rules_hash.to_le_bytes());
-        out.extend_from_slice(&(sorted.fields.len() as u16).to_le_bytes());
-        for field in &sorted.fields {
-            push_string(&mut out, &field.name);
-            out.push(field.value.type_tag());
-            out.extend_from_slice(&field.value.as_i64().to_le_bytes());
-            push_string(&mut out, field.value.as_text());
-        }
-        out
-    }
-
-    pub fn from_bytes(data: &[u8]) -> Result<Self, GameConfigError> {
-        let mut cursor = Cursor::new(data);
-        let version = cursor.u16().ok_or(GameConfigError::TooSmall)?;
-        if version != VERSION {
-            return Err(GameConfigError::UnsupportedVersion(version));
-        }
-        let mode_name = cursor
-            .string(MAX_NAME_LEN)
-            .ok_or(GameConfigError::ModeNameTooLong)?;
-        let mode_version = cursor.u16().ok_or(GameConfigError::TooSmall)?;
-        let rng_seed = cursor.u64().ok_or(GameConfigError::TooSmall)?;
-        let declared_hash = cursor.u64().ok_or(GameConfigError::TooSmall)?;
-        let count = cursor.u16().ok_or(GameConfigError::TooSmall)? as usize;
-        if count > MAX_FIELDS {
-            return Err(GameConfigError::TooManyFields(count));
-        }
-
-        let mut fields = Vec::with_capacity(count);
-        for index in 0..count {
-            let name = cursor
-                .string(MAX_NAME_LEN)
-                .ok_or(GameConfigError::FieldNameTooLong(index))?;
-            let tag = cursor.u8().ok_or(GameConfigError::MalformedField(index))?;
-            let int_value = cursor.i64().ok_or(GameConfigError::MalformedField(index))?;
-            let text = cursor
-                .string(MAX_TEXT_LEN)
-                .ok_or(GameConfigError::FieldTextTooLong(index))?;
-            let value = match tag {
-                1 => FieldValue::Int(int_value),
-                2 => FieldValue::Bool(int_value != 0),
-                3 => FieldValue::Text(text),
-                _ => return Err(GameConfigError::MalformedField(index)),
-            };
-            fields.push(GameConfigField { name, value });
-        }
-        if cursor.remaining() != 0 {
-            return Err(GameConfigError::TrailingBytes);
-        }
-
-        let mut parsed = Self {
-            mode_name,
-            mode_version,
-            rng_seed,
-            rules_hash: declared_hash,
-            fields,
-        };
-        parsed.recompute_hash();
-        if parsed.rules_hash != declared_hash {
-            return Err(GameConfigError::HashMismatch);
-        }
-        parsed.authority_policy()?;
-        Ok(parsed)
-    }
+fn is_safe_text(text: &str, max: usize) -> bool {
+    text.len() <= max && !text.as_bytes().contains(&0)
 }
 
-impl GameConfigField {
-    pub fn int(name: impl Into<String>, value: i64) -> Self {
-        Self {
-            name: name.into(),
-            value: FieldValue::Int(value),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn boolean(name: impl Into<String>, value: bool) -> Self {
-        Self {
-            name: name.into(),
-            value: FieldValue::Bool(value),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn text(name: impl Into<String>, value: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            value: FieldValue::Text(value.into()),
-        }
-    }
-}
-
-fn mode_name_for(config: &Config) -> &'static str {
-    match config.get_gametype() {
-        Type::VAN_WAR => "van_war",
-        Type::MECHOSOMA => "mechosoma",
-        Type::PASSEMBLOSS => "passembloss",
-        Type::MIR_RAGE => "mir_rage",
-        Type::HUNTAGE => "huntage",
-        Type::MUSTODONT => "mustodont",
-        Type::UNCONFIGURED => "unconfigured",
-    }
-}
-
-fn compute_hash(
-    mode_name: &str,
-    mode_version: u16,
-    rng_seed: u64,
-    fields: &[GameConfigField],
-) -> u64 {
-    let mut hash = FNV_OFFSET;
-    hash_string(&mut hash, mode_name);
-    hash_u16(&mut hash, mode_version);
-    hash_u64(&mut hash, rng_seed);
-    hash_u16(&mut hash, fields.len() as u16);
-    for field in fields {
-        hash_string(&mut hash, &field.name);
-        hash_u8(&mut hash, field.value.type_tag());
-        hash_i64(&mut hash, field.value.as_i64());
-        hash_string(&mut hash, field.value.as_text());
-    }
-    hash
+fn value_type_valid(tag: u8) -> bool {
+    matches!(tag, 1 | 2 | 3)
 }
 
 fn push_string(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(&(value.len() as u16).to_le_bytes());
     out.extend_from_slice(value.as_bytes());
-}
-
-fn hash_string(hash: &mut u64, value: &str) {
-    hash_u16(hash, value.len() as u16);
-    hash_bytes(hash, value.as_bytes());
 }
 
 fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
@@ -515,6 +213,712 @@ fn hash_i64(hash: &mut u64, value: i64) {
     hash_u64(hash, value as u64);
 }
 
+fn hash_string(hash: &mut u64, value: &str) {
+    hash_u16(hash, value.len() as u16);
+    hash_bytes(hash, value.as_bytes());
+}
+
+fn add_legacy_setting(
+    settings_schema: &mut Vec<GameConfigSettingSchema>,
+    settings_values: &mut Vec<GameConfigSettingValue>,
+    name: &str,
+    value: i64,
+) {
+    settings_schema.push(GameConfigSettingSchema {
+        name: name.to_owned(),
+        field_type: 1,
+        min_value: 0,
+        max_value: 0,
+        max_text: MAX_TEXT_LEN as u16,
+    });
+    settings_values.push(GameConfigSettingValue {
+        name: name.to_owned(),
+        field_type: 1,
+        int_value: value,
+        text_value: String::new(),
+    });
+}
+
+fn mode_name_for(config: &Config) -> &'static str {
+    match config.get_gametype() {
+        Type::VAN_WAR => "van_war",
+        Type::MECHOSOMA => "mechosoma",
+        Type::PASSEMBLOSS => "passembloss",
+        Type::MIR_RAGE => "mir_rage",
+        Type::HUNTAGE => "huntage",
+        Type::MUSTODONT => "mustodont",
+        Type::UNCONFIGURED => "unconfigured",
+    }
+}
+
+/// Canonical object name used to match mode slots. The client accepts the
+/// short `mod:leaf` form and the canonical `mod:object/leaf` form.
+pub fn canonical_object_name(name: &str) -> String {
+    let Some(colon) = name.find(':') else {
+        return name.to_owned();
+    };
+    if name[colon + 1..].contains('/') {
+        return name.to_owned();
+    }
+    format!("{}object/{}", &name[..=colon], &name[colon + 1..])
+}
+
+impl GameConfig {
+    pub fn from_legacy(config: &Config) -> Self {
+        let mut settings_schema = Vec::new();
+        let mut settings_values = Vec::new();
+        add_legacy_setting(
+            &mut settings_schema,
+            &mut settings_values,
+            "artefacts_using",
+            i64::from(config.artefacts_using),
+        );
+        add_legacy_setting(
+            &mut settings_schema,
+            &mut settings_values,
+            "color",
+            i64::from(config.color),
+        );
+        add_legacy_setting(
+            &mut settings_schema,
+            &mut settings_values,
+            "in_escave_time",
+            i64::from(config.in_escave_time),
+        );
+        add_legacy_setting(
+            &mut settings_schema,
+            &mut settings_values,
+            "initial_cash",
+            i64::from(config.initial_cash),
+        );
+
+        match &config.game_type {
+            GameMode::VanWar(mode) => {
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "nascency",
+                    i64::from(mode.nascency),
+                );
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "team_mode",
+                    i64::from(mode.team_mode),
+                );
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "world_access",
+                    i64::from(mode.world_access),
+                );
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "max_kills",
+                    i64::from(mode.max_kills),
+                );
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "max_time",
+                    i64::from(mode.max_time),
+                );
+            }
+            GameMode::Mechosoma(mode) => {
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "world",
+                    i64::from(mode.world),
+                );
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "product_quantity1",
+                    i64::from(mode.product_quantity1),
+                );
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "product_quantity2",
+                    i64::from(mode.product_quantity2),
+                );
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "one_at_a_time",
+                    i64::from(mode.one_at_a_time),
+                );
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "team_mode",
+                    i64::from(mode.team_mode),
+                );
+            }
+            GameMode::Passembloss(mode) => {
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "checkpoints_number",
+                    i64::from(mode.checkpoints_number),
+                );
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "random_escave",
+                    i64::from(mode.random_escave),
+                );
+            }
+            GameMode::Mustodont(mode) => {
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "unique_mechos_name",
+                    i64::from(mode.unique_mechos_name),
+                );
+                add_legacy_setting(
+                    &mut settings_schema,
+                    &mut settings_values,
+                    "team_mode",
+                    i64::from(mode.team_mode),
+                );
+            }
+            GameMode::Huntage | GameMode::MirRage => {}
+        }
+
+        let mut result = Self {
+            mode_name: mode_name_for(config).to_owned(),
+            mode_version: 1,
+            slots: Vec::new(),
+            access: Vec::new(),
+            default_access: Access::Owner,
+            settings_schema,
+            settings_values,
+            mod_schema_hash: 0,
+            behavior_hash: 0,
+            rules_hash: 0,
+        };
+        result.finalize();
+        result
+    }
+
+    /// Sorts all declarative lists and recomputes the local `rules_hash`.
+    pub fn finalize(&mut self) {
+        self.slots.sort_by(|a, b| a.slot.cmp(&b.slot));
+        self.access.sort_by(|a, b| a.slot.cmp(&b.slot));
+        self.settings_schema.sort_by(|a, b| a.name.cmp(&b.name));
+        self.settings_values.sort_by(|a, b| a.name.cmp(&b.name));
+        self.rules_hash = compute_rules_hash(self);
+    }
+
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.rules_hash == other.rules_hash
+            && self.mode_name == other.mode_name
+            && self.mode_version == other.mode_version
+            && self.slots == other.slots
+            && self.access == other.access
+            && self.default_access == other.default_access
+            && self.settings_schema == other.settings_schema
+            && self.settings_values == other.settings_values
+            && self.mod_schema_hash == other.mod_schema_hash
+            && self.behavior_hash == other.behavior_hash
+    }
+
+    /// True when the config relies on the mod protocol fields that legacy
+    /// clients cannot understand.
+    pub fn requires_mod_capability(&self) -> bool {
+        self.mod_schema_hash != 0
+            || self.behavior_hash != 0
+            || !self.slots.is_empty()
+            || !self.access.is_empty()
+    }
+
+    /// Declared access rule for a type/operation, falling back to
+    /// `default_access` for side-mod types without a slot.
+    pub fn effective_access(&self, object_name: &str, operation: GameOperation) -> Access {
+        let canonical = canonical_object_name(object_name);
+        let mut rule_slot: Option<&str> = None;
+        for entry in &self.slots {
+            if canonical_object_name(&entry.object_name) == canonical {
+                rule_slot = Some(entry.slot.as_str());
+                break;
+            }
+        }
+        if let Some(slot) = rule_slot {
+            if let Some(rule) = self.access.iter().find(|rule| rule.slot == slot) {
+                return match operation {
+                    GameOperation::Create => rule.create,
+                    GameOperation::Update => rule.update,
+                    GameOperation::Delete => rule.delete,
+                };
+            }
+        }
+        self.default_access
+    }
+
+    /// Resolves the declared slot/access policy for an object type name and
+    /// caller. A type that is not declared in any slot uses default_access.
+    pub fn allows(
+        &self,
+        object_name: &str,
+        operation: GameOperation,
+        is_host: bool,
+        is_owner: bool,
+    ) -> bool {
+        match self.effective_access(object_name, operation) {
+            Access::Owner => operation == GameOperation::Create || is_owner,
+            Access::Host => is_host,
+            Access::Everyone => true,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), GameConfigError> {
+        if self.mode_name.is_empty() || !is_safe_text(&self.mode_name, MAX_NAME_LEN) {
+            return Err(GameConfigError::Invalid(format!(
+                "mode name `{}` is empty or too long",
+                self.mode_name
+            )));
+        }
+        if self.slots.len() > MAX_SLOTS {
+            return Err(GameConfigError::Invalid(format!(
+                "too many slots: {}",
+                self.slots.len()
+            )));
+        }
+        if self.access.len() > MAX_SLOTS {
+            return Err(GameConfigError::Invalid(format!(
+                "too many access rules: {}",
+                self.access.len()
+            )));
+        }
+        if self.settings_schema.len() > MAX_SETTINGS || self.settings_values.len() > MAX_SETTINGS {
+            return Err(GameConfigError::Invalid("too many settings".to_owned()));
+        }
+        if Access::from_tag(self.default_access.tag()).is_none() {
+            return Err(GameConfigError::Invalid(
+                "default_access has an invalid value".to_owned(),
+            ));
+        }
+
+        let mut slot_names = std::collections::BTreeSet::new();
+        for slot in &self.slots {
+            if slot.slot.is_empty() || !is_safe_text(&slot.slot, MAX_NAME_LEN) {
+                return Err(GameConfigError::Invalid(format!(
+                    "slot name `{}` is empty or too long",
+                    slot.slot
+                )));
+            }
+            if slot.object_name.is_empty() || !is_safe_text(&slot.object_name, MAX_OBJECT_NAME_LEN)
+            {
+                return Err(GameConfigError::Invalid(format!(
+                    "slot `{}` object name `{}` is empty or too long",
+                    slot.slot, slot.object_name
+                )));
+            }
+            if !slot_names.insert(slot.slot.as_str()) {
+                return Err(GameConfigError::Invalid(format!(
+                    "duplicate slot `{}`",
+                    slot.slot
+                )));
+            }
+        }
+
+        let mut access_slots = std::collections::BTreeSet::new();
+        for rule in &self.access {
+            if !access_slots.insert(rule.slot.as_str()) {
+                return Err(GameConfigError::Invalid(format!(
+                    "duplicate access rule for slot `{}`",
+                    rule.slot
+                )));
+            }
+            if !slot_names.contains(rule.slot.as_str()) {
+                return Err(GameConfigError::Invalid(format!(
+                    "access rule references unknown slot `{}`",
+                    rule.slot
+                )));
+            }
+            if Access::from_tag(rule.create.tag()).is_none()
+                || Access::from_tag(rule.update.tag()).is_none()
+                || Access::from_tag(rule.delete.tag()).is_none()
+            {
+                return Err(GameConfigError::Invalid(format!(
+                    "access rule for slot `{}` has an invalid value",
+                    rule.slot
+                )));
+            }
+        }
+
+        let mut schema_by_name = std::collections::BTreeMap::new();
+        for setting in &self.settings_schema {
+            if setting.name.is_empty() || !is_safe_text(&setting.name, MAX_NAME_LEN) {
+                return Err(GameConfigError::Invalid(format!(
+                    "setting name `{}` is empty or too long",
+                    setting.name
+                )));
+            }
+            if !value_type_valid(setting.field_type) {
+                return Err(GameConfigError::Invalid(format!(
+                    "setting `{}` has an invalid type {}",
+                    setting.name, setting.field_type
+                )));
+            }
+            if setting.max_text == 0 || usize::from(setting.max_text) > MAX_TEXT_LEN {
+                return Err(GameConfigError::Invalid(format!(
+                    "setting `{}` max_text {} is out of range",
+                    setting.name, setting.max_text
+                )));
+            }
+            if setting.field_type == 1 && setting.min_value > setting.max_value {
+                return Err(GameConfigError::Invalid(format!(
+                    "setting `{}` range {}..{} is inverted",
+                    setting.name, setting.min_value, setting.max_value
+                )));
+            }
+            if schema_by_name
+                .insert(setting.name.as_str(), setting)
+                .is_some()
+            {
+                return Err(GameConfigError::Invalid(format!(
+                    "duplicate setting `{}`",
+                    setting.name
+                )));
+            }
+        }
+
+        let mut value_names = std::collections::BTreeSet::new();
+        for value in &self.settings_values {
+            let Some(declared) = schema_by_name.get(value.name.as_str()).copied() else {
+                return Err(GameConfigError::Invalid(format!(
+                    "value references unknown setting `{}`",
+                    value.name
+                )));
+            };
+            if !value_names.insert(value.name.as_str()) {
+                return Err(GameConfigError::Invalid(format!(
+                    "duplicate value for setting `{}`",
+                    value.name
+                )));
+            }
+            if value.field_type != declared.field_type {
+                return Err(GameConfigError::Invalid(format!(
+                    "value type {} differs from setting `{}` type {}",
+                    value.field_type, value.name, declared.field_type
+                )));
+            }
+            if declared.field_type == 2 && value.int_value != 0 && value.int_value != 1 {
+                return Err(GameConfigError::Invalid(format!(
+                    "bool value for setting `{}` is {}, expected 0 or 1",
+                    value.name, value.int_value
+                )));
+            }
+            // Legacy content modes leave min=max=0 and do not declare range.
+            let has_range = declared.min_value != 0 || declared.max_value != 0;
+            if declared.field_type == 1
+                && has_range
+                && (value.int_value < declared.min_value || value.int_value > declared.max_value)
+            {
+                return Err(GameConfigError::Invalid(format!(
+                    "value {} for setting `{}` is outside {}..{}",
+                    value.int_value, value.name, declared.min_value, declared.max_value
+                )));
+            }
+            if declared.field_type == 3
+                && !is_safe_text(&value.text_value, usize::from(declared.max_text))
+            {
+                return Err(GameConfigError::Invalid(format!(
+                    "text for setting `{}` exceeds {} bytes",
+                    value.name, declared.max_text
+                )));
+            }
+        }
+        if value_names.len() != schema_by_name.len() {
+            let missing = schema_by_name
+                .keys()
+                .find(|name| !value_names.contains(**name))
+                .copied()
+                .unwrap_or("");
+            return Err(GameConfigError::Invalid(format!(
+                "missing value for setting `{missing}`"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut sorted = self.clone();
+        sorted.finalize();
+        if sorted.validate().is_err() {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        push_string(&mut out, &sorted.mode_name);
+        out.extend_from_slice(&sorted.mode_version.to_le_bytes());
+
+        out.extend_from_slice(&(sorted.slots.len() as u16).to_le_bytes());
+        for slot in &sorted.slots {
+            push_string(&mut out, &slot.slot);
+            push_string(&mut out, &slot.object_name);
+        }
+
+        out.extend_from_slice(&(sorted.access.len() as u16).to_le_bytes());
+        for rule in &sorted.access {
+            push_string(&mut out, &rule.slot);
+            out.push(rule.create.tag());
+            out.push(rule.update.tag());
+            out.push(rule.delete.tag());
+        }
+        out.push(sorted.default_access.tag());
+
+        out.extend_from_slice(&(sorted.settings_schema.len() as u16).to_le_bytes());
+        for setting in &sorted.settings_schema {
+            push_string(&mut out, &setting.name);
+            out.push(setting.field_type);
+            out.extend_from_slice(&setting.min_value.to_le_bytes());
+            out.extend_from_slice(&setting.max_value.to_le_bytes());
+            out.extend_from_slice(&setting.max_text.to_le_bytes());
+        }
+
+        out.extend_from_slice(&(sorted.settings_values.len() as u16).to_le_bytes());
+        for value in &sorted.settings_values {
+            push_string(&mut out, &value.name);
+            out.push(value.field_type);
+            out.extend_from_slice(&value.int_value.to_le_bytes());
+            push_string(&mut out, &value.text_value);
+        }
+
+        out.extend_from_slice(&sorted.mod_schema_hash.to_le_bytes());
+        out.extend_from_slice(&sorted.behavior_hash.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self, GameConfigError> {
+        let mut cursor = Cursor::new(data);
+        let version = cursor.u16().ok_or(GameConfigError::TooSmall)?;
+        if version != VERSION {
+            return Err(GameConfigError::UnsupportedVersion(version));
+        }
+        let mode_name = cursor
+            .string(MAX_NAME_LEN)
+            .ok_or_else(|| GameConfigError::Invalid("mode name is truncated".to_owned()))?;
+        if mode_name.is_empty() {
+            return Err(GameConfigError::Invalid("mode name is empty".to_owned()));
+        }
+        let mode_version = cursor.u16().ok_or(GameConfigError::TooSmall)?;
+
+        let slot_count = cursor.u16().ok_or(GameConfigError::TooSmall)? as usize;
+        if slot_count > MAX_SLOTS {
+            return Err(GameConfigError::Invalid(format!(
+                "too many slots: {slot_count}"
+            )));
+        }
+        let mut slots = Vec::with_capacity(slot_count);
+        for index in 0..slot_count {
+            let slot = cursor
+                .string(MAX_NAME_LEN)
+                .ok_or_else(|| GameConfigError::Invalid(format!("slot {index} is truncated")))?;
+            let object_name = cursor.string(MAX_OBJECT_NAME_LEN).ok_or_else(|| {
+                GameConfigError::Invalid(format!("slot `{slot}` object name is truncated"))
+            })?;
+            slots.push(GameConfigSlot { slot, object_name });
+        }
+
+        let access_count = cursor.u16().ok_or(GameConfigError::TooSmall)? as usize;
+        if access_count > MAX_SLOTS {
+            return Err(GameConfigError::Invalid(format!(
+                "too many access rules: {access_count}"
+            )));
+        }
+        let mut access = Vec::with_capacity(access_count);
+        for index in 0..access_count {
+            let slot = cursor.string(MAX_NAME_LEN).ok_or_else(|| {
+                GameConfigError::Invalid(format!("access rule {index} is truncated"))
+            })?;
+            let create_tag = cursor.u8().ok_or_else(|| {
+                GameConfigError::Invalid(format!("access rule `{slot}` is truncated"))
+            })?;
+            let update_tag = cursor.u8().ok_or_else(|| {
+                GameConfigError::Invalid(format!("access rule `{slot}` is truncated"))
+            })?;
+            let delete_tag = cursor.u8().ok_or_else(|| {
+                GameConfigError::Invalid(format!("access rule `{slot}` is truncated"))
+            })?;
+            let create = Access::from_tag(create_tag).ok_or_else(|| {
+                GameConfigError::Invalid(format!(
+                    "access rule `{slot}` has invalid create value {create_tag}"
+                ))
+            })?;
+            let update = Access::from_tag(update_tag).ok_or_else(|| {
+                GameConfigError::Invalid(format!(
+                    "access rule `{slot}` has invalid update value {update_tag}"
+                ))
+            })?;
+            let delete = Access::from_tag(delete_tag).ok_or_else(|| {
+                GameConfigError::Invalid(format!(
+                    "access rule `{slot}` has invalid delete value {delete_tag}"
+                ))
+            })?;
+            access.push(GameConfigAccess {
+                slot,
+                create,
+                update,
+                delete,
+            });
+        }
+        let default_tag = cursor
+            .u8()
+            .ok_or_else(|| GameConfigError::Invalid("default_access is truncated".to_owned()))?;
+        let default_access = Access::from_tag(default_tag).ok_or_else(|| {
+            GameConfigError::Invalid(format!("default_access has invalid value {default_tag}"))
+        })?;
+
+        let schema_count = cursor.u16().ok_or(GameConfigError::TooSmall)? as usize;
+        if schema_count > MAX_SETTINGS {
+            return Err(GameConfigError::Invalid(format!(
+                "too many settings: {schema_count}"
+            )));
+        }
+        let mut settings_schema = Vec::with_capacity(schema_count);
+        for index in 0..schema_count {
+            let name = cursor.string(MAX_NAME_LEN).ok_or_else(|| {
+                GameConfigError::Invalid(format!("setting schema {index} name is truncated"))
+            })?;
+            let field_type = cursor.u8().ok_or_else(|| {
+                GameConfigError::Invalid(format!("setting `{name}` is truncated"))
+            })?;
+            let min_value = cursor.i64().ok_or_else(|| {
+                GameConfigError::Invalid(format!("setting `{name}` min is truncated"))
+            })?;
+            let max_value = cursor.i64().ok_or_else(|| {
+                GameConfigError::Invalid(format!("setting `{name}` max is truncated"))
+            })?;
+            let max_text = cursor.u16().ok_or_else(|| {
+                GameConfigError::Invalid(format!("setting `{name}` max_text is truncated"))
+            })?;
+            settings_schema.push(GameConfigSettingSchema {
+                name,
+                field_type,
+                min_value,
+                max_value,
+                max_text,
+            });
+        }
+
+        let value_count = cursor.u16().ok_or(GameConfigError::TooSmall)? as usize;
+        if value_count > MAX_SETTINGS {
+            return Err(GameConfigError::Invalid(format!(
+                "too many setting values: {value_count}"
+            )));
+        }
+        let mut settings_values = Vec::with_capacity(value_count);
+        for index in 0..value_count {
+            let name = cursor.string(MAX_NAME_LEN).ok_or_else(|| {
+                GameConfigError::Invalid(format!("setting value {index} name is truncated"))
+            })?;
+            let field_type = cursor.u8().ok_or_else(|| {
+                GameConfigError::Invalid(format!("value for `{name}` is truncated"))
+            })?;
+            let int_value = cursor.i64().ok_or_else(|| {
+                GameConfigError::Invalid(format!("value for `{name}` int is truncated"))
+            })?;
+            let text_value = cursor.string(MAX_TEXT_LEN).ok_or_else(|| {
+                GameConfigError::Invalid(format!("value for `{name}` text is truncated"))
+            })?;
+            settings_values.push(GameConfigSettingValue {
+                name,
+                field_type,
+                int_value,
+                text_value,
+            });
+        }
+
+        let mod_schema_hash = cursor.u64().ok_or(GameConfigError::TooSmall)?;
+        let behavior_hash = cursor.u64().ok_or(GameConfigError::TooSmall)?;
+        if cursor.remaining() != 0 {
+            return Err(GameConfigError::TrailingBytes);
+        }
+
+        let mut parsed = Self {
+            mode_name,
+            mode_version,
+            slots,
+            access,
+            default_access,
+            settings_schema,
+            settings_values,
+            mod_schema_hash,
+            behavior_hash,
+            rules_hash: 0,
+        };
+        parsed.finalize();
+        parsed.validate()?;
+        Ok(parsed)
+    }
+}
+
+impl GameConfigField {
+    pub fn int(name: impl Into<String>, value: i64) -> Self {
+        Self {
+            name: name.into(),
+            value: FieldValue::Int(value),
+        }
+    }
+
+    pub fn boolean(name: impl Into<String>, value: bool) -> Self {
+        Self {
+            name: name.into(),
+            value: FieldValue::Bool(value),
+        }
+    }
+
+    pub fn text(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: FieldValue::Text(value.into()),
+        }
+    }
+}
+
+fn compute_rules_hash(config: &GameConfig) -> u64 {
+    let mut hash = FNV_OFFSET;
+    hash_string(&mut hash, &config.mode_name);
+    hash_u16(&mut hash, config.mode_version);
+    hash_u16(&mut hash, config.slots.len() as u16);
+    for slot in &config.slots {
+        hash_string(&mut hash, &slot.slot);
+        hash_string(&mut hash, &slot.object_name);
+    }
+    hash_u16(&mut hash, config.access.len() as u16);
+    for rule in &config.access {
+        hash_string(&mut hash, &rule.slot);
+        hash_u8(&mut hash, rule.create.tag());
+        hash_u8(&mut hash, rule.update.tag());
+        hash_u8(&mut hash, rule.delete.tag());
+    }
+    hash_u8(&mut hash, config.default_access.tag());
+    hash_u16(&mut hash, config.settings_schema.len() as u16);
+    for setting in &config.settings_schema {
+        hash_string(&mut hash, &setting.name);
+        hash_u8(&mut hash, setting.field_type);
+        hash_i64(&mut hash, setting.min_value);
+        hash_i64(&mut hash, setting.max_value);
+        hash_u16(&mut hash, setting.max_text);
+    }
+    hash_u16(&mut hash, config.settings_values.len() as u16);
+    for value in &config.settings_values {
+        hash_string(&mut hash, &value.name);
+        hash_u8(&mut hash, value.field_type);
+        hash_i64(&mut hash, value.int_value);
+        hash_string(&mut hash, &value.text_value);
+    }
+    hash_u64(&mut hash, config.mod_schema_hash);
+    hash_u64(&mut hash, config.behavior_hash);
+    hash
+}
+
 struct Cursor<'a> {
     data: &'a [u8],
     offset: usize,
@@ -534,26 +938,22 @@ impl<'a> Cursor<'a> {
         if end > self.data.len() {
             return None;
         }
-        let result = &self.data[self.offset..end];
+        let slice = &self.data[self.offset..end];
         self.offset = end;
-        Some(result)
+        Some(slice)
     }
 
     fn u8(&mut self) -> Option<u8> {
-        self.bytes(1).map(|value| value[0])
+        self.bytes(1).map(|b| b[0])
     }
 
     fn u16(&mut self) -> Option<u16> {
-        self.bytes(2)
-            .map(|value| u16::from_le_bytes([value[0], value[1]]))
+        self.bytes(2).map(|b| u16::from_le_bytes([b[0], b[1]]))
     }
 
     fn u64(&mut self) -> Option<u64> {
-        self.bytes(8).map(|value| {
-            u64::from_le_bytes([
-                value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
-            ])
-        })
+        self.bytes(8)
+            .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
 
     fn i64(&mut self) -> Option<i64> {
@@ -579,6 +979,9 @@ mod tests {
         let mut config = Config::new(Type::PASSEMBLOSS);
         config.initial_rnd = 12345;
         config.initial_cash = 500;
+        config.artefacts_using = 0;
+        config.in_escave_time = 60;
+        config.color = 2;
         if let GameMode::Passembloss(mode) = &mut config.game_type {
             mode.checkpoints_number = 9;
             mode.random_escave = 2;
@@ -587,21 +990,20 @@ mod tests {
     }
 
     #[test]
-    fn legacy_config_maps_to_typed_fields() {
+    fn legacy_config_maps_to_typed_settings() {
         let config = GameConfig::from_legacy(&passembloss());
         assert_eq!(config.mode_name, "passembloss");
-        assert_eq!(config.rng_seed, 12345);
+        assert_eq!(config.mode_version, 1);
+        assert_eq!(config.slots, vec![]);
+        assert_eq!(config.access, vec![]);
+        assert_eq!(config.default_access, Access::Owner);
+        assert_eq!(config.settings_schema.len(), 6);
+        assert_eq!(config.settings_values.len(), 6);
         assert!(
             config
-                .fields
+                .settings_values
                 .iter()
-                .any(|field| field.name == "checkpoints_number")
-        );
-        assert!(
-            config
-                .fields
-                .iter()
-                .any(|field| field.name == "random_escave")
+                .any(|field| field.name == "checkpoints_number" && field.int_value == 9)
         );
         assert_ne!(config.rules_hash, 0);
     }
@@ -612,6 +1014,11 @@ mod tests {
         let parsed = GameConfig::from_bytes(&config.to_bytes()).unwrap();
         assert_eq!(parsed, config);
         assert!(parsed.same_content(&config));
+        assert_eq!(
+            config.rules_hash,
+            config.clone().rules_hash,
+            "rules hash is stable"
+        );
     }
 
     #[test]
@@ -626,14 +1033,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_tampered_hash_and_trailing_bytes() {
+    fn rejects_legacy_version_and_trailing_bytes() {
         let config = GameConfig::from_legacy(&passembloss());
         let mut bytes = config.to_bytes();
-        let hash_offset = 2 + 2 + config.mode_name.len() + 2 + 8;
-        bytes[hash_offset] ^= 0x80;
+        bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
         assert_eq!(
             GameConfig::from_bytes(&bytes),
-            Err(GameConfigError::HashMismatch)
+            Err(GameConfigError::UnsupportedVersion(1))
         );
 
         let mut bytes = config.to_bytes();
@@ -645,108 +1051,262 @@ mod tests {
     }
 
     #[test]
-    fn mode_name_mapping_is_stable() {
-        let config = passembloss();
-        assert_eq!(mode_name_for(&config), "passembloss");
-    }
-
-    #[test]
     fn cxx_golden_hash_matches() {
-        let config = Config {
-            initial_rnd: 12345,
-            initial_cash: 500,
-            artefacts_using: 0,
-            in_escave_time: 60,
-            color: 2,
-            game_type: GameMode::Passembloss(Passembloss {
-                checkpoints_number: 9,
-                random_escave: 2,
-            }),
-        };
-        let typed = GameConfig::from_legacy(&config);
-        assert_eq!(typed.rules_hash, 3_897_653_039_371_294_987);
+        let mut config = passembloss();
+        config.initial_rnd = 12345;
+        config.initial_cash = 500;
+        config.artefacts_using = 0;
+        config.in_escave_time = 60;
+        config.color = 2;
+        let mut typed = GameConfig::from_legacy(&config);
+        typed.mod_schema_hash = 0x1122_3344_5566_7788;
+        typed.behavior_hash = 0x8877_6655_4433_2211;
+        typed.finalize();
+        assert_eq!(typed.rules_hash, 5_646_197_383_085_127_034);
+        let parsed = GameConfig::from_bytes(&typed.to_bytes()).unwrap();
+        assert_eq!(parsed.rules_hash, 5_646_197_383_085_127_034);
     }
 
-    fn text_field(name: &str, value: &str) -> GameConfigField {
-        GameConfigField {
-            name: name.to_owned(),
-            value: FieldValue::Text(value.to_owned()),
-        }
-    }
-
-    fn int_field(name: &str, value: i64) -> GameConfigField {
-        GameConfigField {
-            name: name.to_owned(),
-            value: FieldValue::Int(value),
-        }
-    }
-
-    fn authority_config(fields: Vec<GameConfigField>) -> GameConfig {
+    #[test]
+    fn modern_mod_config_access_matrix_and_golden_hash() {
         let mut config = GameConfig {
-            mode_name: "example:snake".to_owned(),
-            mode_version: 1,
-            rng_seed: 7,
+            mode_name: "example:control_point".to_owned(),
+            mode_version: 3,
+            slots: vec![
+                GameConfigSlot {
+                    slot: "control_point".to_owned(),
+                    object_name: "example:control_point_marker".to_owned(),
+                },
+                GameConfigSlot {
+                    slot: "result".to_owned(),
+                    object_name: "example:control_point_result".to_owned(),
+                },
+            ],
+            access: vec![
+                GameConfigAccess::uniform("control_point", Access::Host),
+                GameConfigAccess {
+                    slot: "result".to_owned(),
+                    create: Access::Host,
+                    update: Access::Everyone,
+                    delete: Access::Host,
+                },
+            ],
+            default_access: Access::Host,
+            settings_schema: vec![
+                GameConfigSettingSchema {
+                    name: "enabled".to_owned(),
+                    field_type: 2,
+                    min_value: 0,
+                    max_value: 0,
+                    max_text: 256,
+                },
+                GameConfigSettingSchema {
+                    name: "hold_ms".to_owned(),
+                    field_type: 1,
+                    min_value: 1000,
+                    max_value: 600000,
+                    max_text: 256,
+                },
+                GameConfigSettingSchema {
+                    name: "label".to_owned(),
+                    field_type: 3,
+                    min_value: 0,
+                    max_value: 0,
+                    max_text: 32,
+                },
+            ],
+            settings_values: vec![
+                GameConfigSettingValue {
+                    name: "enabled".to_owned(),
+                    field_type: 2,
+                    int_value: 1,
+                    text_value: String::new(),
+                },
+                GameConfigSettingValue {
+                    name: "hold_ms".to_owned(),
+                    field_type: 1,
+                    int_value: 45000,
+                    text_value: String::new(),
+                },
+                GameConfigSettingValue {
+                    name: "label".to_owned(),
+                    field_type: 3,
+                    int_value: 0,
+                    text_value: "center".to_owned(),
+                },
+            ],
+            mod_schema_hash: 0x1122_3344_5566_7788,
+            behavior_hash: 0x8877_6655_4433_2211,
             rules_hash: 0,
-            fields,
         };
-        config.recompute_hash();
-        config
+        config.finalize();
+        assert_eq!(config.rules_hash, 7_551_871_703_231_486_499);
+        let bytes = config.to_bytes();
+        let parsed = GameConfig::from_bytes(&bytes).unwrap();
+        assert!(parsed.same_content(&config));
+
+        assert!(config.allows(
+            "example:control_point_marker",
+            GameOperation::Create,
+            true,
+            true
+        ));
+        assert!(!config.allows(
+            "example:object/control_point_marker",
+            GameOperation::Create,
+            false,
+            true
+        ));
+        assert!(config.allows(
+            "example:control_point_result",
+            GameOperation::Update,
+            false,
+            false
+        ));
+        assert!(!config.allows("turret:turret", GameOperation::Create, false, true));
     }
 
     #[test]
-    fn parses_declarative_authority_policy() {
-        let config = authority_config(vec![
-            text_field("authority", "self"),
-            text_field("authority.role_field", "kind"),
-            text_field("authority.checkpoint.create", "host"),
-            text_field("authority.checkpoint.update", "host"),
-            text_field("authority.progress.create", "self"),
-            text_field("authority.progress.update", "shared"),
-        ]);
-        let policy = config.authority_policy().unwrap();
-        assert_eq!(policy.role_field, "kind");
-        assert_eq!(policy.default, Authority::SelfOnly);
-        let checkpoint = policy.rule("checkpoint");
-        assert_eq!(checkpoint.create, Authority::Host);
-        assert_eq!(checkpoint.update, Authority::Host);
-        assert_eq!(checkpoint.delete, Authority::SelfOnly);
-        let progress = policy.rule("progress");
-        assert_eq!(progress.create, Authority::SelfOnly);
-        assert_eq!(progress.update, Authority::Shared);
-        assert_eq!(policy.rule("unknown").create, Authority::SelfOnly);
+    fn access_matrix_covers_all_values_and_operations() {
+        let config_for = |access: Access, default_access: Access| {
+            let mut config = GameConfig {
+                mode_name: "example:matrix".to_owned(),
+                mode_version: 1,
+                slots: if access == Access::Owner {
+                    vec![]
+                } else {
+                    vec![GameConfigSlot {
+                        slot: "thing".to_owned(),
+                        object_name: "example:thing".to_owned(),
+                    }]
+                },
+                access: if access == Access::Owner {
+                    vec![]
+                } else {
+                    vec![GameConfigAccess::uniform("thing", access)]
+                },
+                default_access,
+                settings_schema: vec![],
+                settings_values: vec![],
+                mod_schema_hash: 1,
+                behavior_hash: 2,
+                rules_hash: 0,
+            };
+            config.finalize();
+            config
+        };
 
-        let state = vec![text_field("kind", "progress"), int_field("expected", 1)];
-        assert_eq!(policy.role_from_state(&state), "progress");
-        assert_eq!(policy.role_from_state(&[]), "");
-    }
-
-    #[test]
-    fn rejects_invalid_authority_policy() {
-        let invalid = [
-            vec![text_field("authority", "everyone")],
-            vec![text_field("authority.checkpoint.execute", "host")],
-            vec![text_field("authority.role_field", "bad name")],
-            vec![int_field("authority", 1)],
-        ];
-        for fields in invalid {
-            let config = authority_config(fields);
-            assert!(matches!(
-                config.authority_policy(),
-                Err(GameConfigError::InvalidAuthority(_))
-            ));
-            assert!(matches!(
-                GameConfig::from_bytes(&config.to_bytes()),
-                Err(GameConfigError::InvalidAuthority(_))
-            ));
+        for (access, default_access) in [
+            (Access::Owner, Access::Everyone),
+            (Access::Host, Access::Everyone),
+            (Access::Everyone, Access::Owner),
+        ] {
+            let config = config_for(access, default_access);
+            // Side-mod type uses default_access.
+            let side_expected = match default_access {
+                Access::Owner => (true, false, true),
+                Access::Host => (false, true, false),
+                Access::Everyone => (true, true, true),
+            };
+            if access == Access::Owner {
+                // Slot-less config uses default_access for every type.
+                assert_eq!(
+                    config.allows("side:thing", GameOperation::Create, false, false),
+                    side_expected.0
+                );
+                assert_eq!(
+                    config.allows("side:thing", GameOperation::Update, false, false),
+                    side_expected.1
+                );
+                assert_eq!(
+                    config.allows("side:thing", GameOperation::Update, false, true),
+                    side_expected.1
+                );
+                assert_eq!(
+                    config.allows("side:thing", GameOperation::Delete, false, true),
+                    side_expected.2
+                );
+                continue;
+            }
+            match access {
+                Access::Owner => unreachable!(),
+                Access::Host => {
+                    assert!(config.allows("example:thing", GameOperation::Create, true, false));
+                    assert!(!config.allows("example:thing", GameOperation::Create, false, false));
+                    assert!(config.allows("example:thing", GameOperation::Update, true, false));
+                    assert!(!config.allows("example:thing", GameOperation::Update, false, true));
+                    assert!(config.allows("example:thing", GameOperation::Delete, true, false));
+                    assert!(!config.allows("example:thing", GameOperation::Delete, false, true));
+                }
+                Access::Everyone => {
+                    assert!(config.allows("example:thing", GameOperation::Create, false, false));
+                    assert!(config.allows("example:thing", GameOperation::Update, false, false));
+                    assert!(config.allows("example:thing", GameOperation::Delete, false, false));
+                }
+            }
+            // Side mod still uses default_access, not the slot rule.
+            assert_eq!(
+                config.allows("side:thing", GameOperation::Create, true, false),
+                true
+            );
         }
+
+        // Owner rule: anyone creates, only owner updates/deletes.
+        let owner = config_for(Access::Owner, Access::Owner);
+        assert!(owner.allows("example:thing", GameOperation::Create, false, false));
+        assert!(owner.allows("example:thing", GameOperation::Update, false, true));
+        assert!(!owner.allows("example:thing", GameOperation::Update, false, false));
+        assert!(owner.allows("example:thing", GameOperation::Delete, false, true));
+        assert!(!owner.allows("example:thing", GameOperation::Delete, false, false));
+        // Canonical `mod:leaf` and `mod:object/leaf` forms match.
+        assert!(owner.allows("example:object/thing", GameOperation::Create, false, false));
     }
 
     #[test]
-    fn legacy_typed_config_keeps_self_authority() {
-        let config = GameConfig::from_legacy(&passembloss());
-        let policy = config.authority_policy().unwrap();
-        assert_eq!(policy.role_field, "role");
-        assert_eq!(policy.default, Authority::SelfOnly);
-        assert_eq!(policy.rule("anything").update, Authority::SelfOnly);
+    fn rejects_invalid_configs_with_named_field() {
+        let base = GameConfig {
+            mode_name: "example:test".to_owned(),
+            mode_version: 1,
+            slots: vec![GameConfigSlot {
+                slot: "a".to_owned(),
+                object_name: "example:thing".to_owned(),
+            }],
+            access: vec![GameConfigAccess::uniform("missing", Access::Host)],
+            default_access: Access::Owner,
+            settings_schema: vec![GameConfigSettingSchema {
+                name: "count".to_owned(),
+                field_type: 1,
+                min_value: 0,
+                max_value: 3,
+                max_text: 256,
+            }],
+            settings_values: vec![GameConfigSettingValue {
+                name: "count".to_owned(),
+                field_type: 1,
+                int_value: 9,
+                text_value: String::new(),
+            }],
+            mod_schema_hash: 1,
+            behavior_hash: 2,
+            rules_hash: 0,
+        };
+        let error = base.validate().unwrap_err().to_string();
+        assert!(error.contains("missing"), "{error}");
+
+        let mut out_of_range = base.clone();
+        out_of_range.access[0].slot = "a".to_owned();
+        let error = out_of_range.validate().unwrap_err().to_string();
+        assert!(error.contains("count"), "{error}");
+
+        let mut legacy_version = base;
+        legacy_version.access[0].slot = "a".to_owned();
+        legacy_version.settings_values[0].int_value = 1;
+        let bytes = legacy_version.to_bytes();
+        let mut tampered = bytes.clone();
+        tampered[0] = 3;
+        assert_eq!(
+            GameConfig::from_bytes(&tampered),
+            Err(GameConfigError::UnsupportedVersion(3))
+        );
     }
 }

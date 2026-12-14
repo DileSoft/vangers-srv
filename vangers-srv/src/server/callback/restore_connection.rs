@@ -34,18 +34,59 @@ impl OnUpdate_RestoreConnection for Server {
         let game_id = slice_le_to_i32(&packet.data[..4]) as u32;
         let player_id = packet.data[4];
 
-        let client_manifest = self
-            .clients
-            .iter()
-            .find(|client| client.id == client_id)
-            .map(|client| client.mod_manifest.clone())
-            .unwrap_or_default();
-        let manifest_matches = self
-            .games
-            .get(&game_id)
-            .map(|game| game.mod_manifest.same_content(&client_manifest))
+        let Some(client) = self.clients.iter().find(|client| client.id == client_id) else {
+            return Ok(OnUpdateOk::Response(Packet::new(
+                Action::RESTORE_CONNECTION_RESPONSE,
+                &[0],
+            )));
+        };
+        let client_manifest = client.mod_manifest.clone();
+        let client_types = client.pending_entity_types.clone();
+        let supports_mods = client.supports_mods;
+        let supports_objects = client.supports_objects;
+        let supports_game_config = client.supports_game_config;
+        let Some(game_ref) = self.games.get(&game_id) else {
+            return Ok(OnUpdateOk::Response(Packet::new(
+                Action::RESTORE_CONNECTION_RESPONSE,
+                &[0],
+            )));
+        };
+        let needs_mods = !game_ref.mod_manifest.is_empty();
+        let needs_objects = game_ref
+            .entity_types
+            .as_ref()
+            .map(|types| !types.is_empty())
             .unwrap_or(false);
-        if !manifest_matches {
+        let needs_config = game_ref
+            .game_config
+            .as_ref()
+            .map(|config| config.requires_mod_capability())
+            .unwrap_or(false);
+        if (needs_mods && !supports_mods)
+            || (needs_objects && !supports_objects)
+            || (needs_config && !supports_game_config)
+        {
+            return Ok(OnUpdateOk::Response(Packet::new(
+                Action::RESTORE_CONNECTION_RESPONSE,
+                &[0],
+            )));
+        }
+        if !game_ref.mod_manifest.same_content(&client_manifest) {
+            if let Some(detail) = game_ref.mod_manifest.mismatch_detail(&client_manifest) {
+                ::tracing::warn!(client_id, game_id, "restore manifest mismatch: {detail}");
+            }
+            return Ok(OnUpdateOk::Response(Packet::new(
+                Action::RESTORE_CONNECTION_RESPONSE,
+                &[0],
+            )));
+        }
+        let types_match = match (&game_ref.entity_types, &client_types) {
+            (Some(current), Some(offered)) => current.same_content(offered),
+            (None, Some(offered)) => offered.is_empty(),
+            (Some(current), None) => current.is_empty(),
+            (None, None) => true,
+        };
+        if !types_match {
             return Ok(OnUpdateOk::Response(Packet::new(
                 Action::RESTORE_CONNECTION_RESPONSE,
                 &[0],
@@ -102,6 +143,8 @@ mod tests {
         let mut game = Game::new(1);
         let old_client_id: ClientID = 11;
         let new_client_id: ClientID = 22;
+        srv.clients
+            .push(crate::client::test_client_with_id(new_client_id));
         let bind_id = game.attach_player(Player::new(old_client_id)).unwrap();
         game.get_mut_player(old_client_id)
             .unwrap()
@@ -136,6 +179,54 @@ mod tests {
         assert!(player.disconnected_until.is_none());
         assert!(game.get_player(old_client_id).is_none());
         assert_eq!(game.host_client_id, Some(new_client_id));
+    }
+
+    #[test]
+    fn restore_connection_restores_host_and_rejects_manifest_mismatch() {
+        use crate::mod_manifest::{ModEntry, ModManifest};
+
+        let mut srv = Server::new(Default::default());
+        let old_client_id: ClientID = 11;
+        let new_client_id: ClientID = 22;
+        let wrong_client_id: ClientID = 33;
+        let manifest = ModManifest::new(0, vec![ModEntry::new("example", "1", 7, 0)]);
+        let mut new_client = crate::client::test_client_with_id(new_client_id);
+        new_client.mod_manifest = manifest.clone();
+        let mut wrong_client = crate::client::test_client_with_id(wrong_client_id);
+        wrong_client.mod_manifest = ModManifest::new(0, vec![ModEntry::new("example", "2", 8, 0)]);
+        srv.clients.push(new_client);
+        srv.clients.push(wrong_client);
+
+        let mut game = Game::new(1);
+        game.mod_manifest = manifest;
+        let bind_id = game.attach_player(Player::new(old_client_id)).unwrap();
+        game.host_client_id = Some(old_client_id);
+        srv.games.insert(1, game);
+
+        let packet = Packet::new(Action::RESTORE_CONNECTION, &[1, 0, 0, 0, bind_id]);
+        match srv.restore_connection(&packet, wrong_client_id).unwrap() {
+            OnUpdateOk::Response(response) => {
+                assert_eq!(response.action, Action::RESTORE_CONNECTION_RESPONSE);
+                assert_eq!(response.data, vec![0]);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert_eq!(
+            srv.games.get(&1).unwrap().host_client_id,
+            Some(old_client_id)
+        );
+
+        match srv.restore_connection(&packet, new_client_id).unwrap() {
+            OnUpdateOk::Response(response) => {
+                assert_eq!(response.action, Action::RESTORE_CONNECTION_RESPONSE);
+                assert_eq!(response.data, vec![1]);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let game = srv.games.get(&1).unwrap();
+        assert_eq!(game.host_client_id, Some(new_client_id));
+        assert!(game.get_player(new_client_id).is_some());
+        assert!(game.get_player(old_client_id).is_none());
     }
 
     #[test]

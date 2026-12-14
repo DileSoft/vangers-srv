@@ -199,7 +199,7 @@ impl OnUpdate_SetWorld for Server {
         if self
             .clients
             .iter()
-            .any(|client| client.id == client_id && client.supports_entities)
+            .any(|client| client.id == client_id && client.supports_objects)
         {
             if let Some(game) = self.get_game_by_clientid(client_id) {
                 for packet in entity_snapshot_packets(game, u16::from(world_id), player_bind_id) {
@@ -226,11 +226,15 @@ impl OnUpdate_SetWorld for Server {
     }
 }
 
-fn entity_snapshot_packets(game: &crate::game::Game, world: u16, viewer_bind: u8) -> Vec<Packet> {
+pub(super) fn entity_snapshot_packets(
+    game: &crate::game::Game,
+    world: u16,
+    viewer_bind: u8,
+) -> Vec<Packet> {
     game.mod_entities
         .all()
         .into_iter()
-        .filter(|entity| entity.visibility() != Visibility::World || entity.world == world)
+        .filter(|entity| entity.visible_to != Visibility::SameWorld || entity.world == world)
         .filter(|entity| game.entity_visible_to(entity, viewer_bind))
         .map(entity_codec::serialize_entity)
         .map(|data| Packet::new(Action::ENTITY_SNAPSHOT, &data))
@@ -556,27 +560,53 @@ mod tests {
 
     #[test]
     fn entity_snapshot_only_contains_the_requested_world() {
+        use crate::mod_entity::Visibility;
         let mut game = Game::new(1);
-        game.entity_types = Some(
-            EntityTypeRegistry::seal(vec![EntityType {
-                name: "example:beacon".to_owned(),
-                version: 1,
-                flags: 0,
-                content_hash: 0,
-                state_schema: Vec::new(),
-            }])
-            .unwrap(),
-        );
+        let mut entity_type = EntityType {
+            name: "example:beacon".to_owned(),
+            version: 1,
+            visible_to: Visibility::SameWorld,
+            team: None,
+            content_hash: 0,
+            properties: Vec::new(),
+        };
+        entity_type.content_hash =
+            crate::mod_entity::compute_object_type_content_hash(&entity_type);
+        game.entity_types = Some(EntityTypeRegistry::seal(vec![entity_type]).unwrap());
         let types = game.entity_types.as_ref().unwrap();
         let state = vec![GameConfigField {
             name: "index".to_owned(),
             value: FieldValue::Int(1),
         }];
         game.mod_entities
-            .create(types, 0, 1, 1, 4, 10, 20, 3, state.clone())
+            .create(
+                types,
+                0,
+                1,
+                1,
+                4,
+                10,
+                20,
+                3,
+                Visibility::SameWorld,
+                None,
+                state.clone(),
+            )
             .unwrap();
         game.mod_entities
-            .create(types, 0, 1, 1, 5, 30, 40, 3, state)
+            .create(
+                types,
+                0,
+                1,
+                1,
+                5,
+                30,
+                40,
+                3,
+                Visibility::SameWorld,
+                None,
+                state,
+            )
             .unwrap();
 
         let packets = entity_snapshot_packets(&game, 4, 1);
@@ -590,6 +620,7 @@ mod tests {
 
     #[test]
     fn entity_snapshot_filters_owner_and_team_visibility() {
+        use crate::mod_entity::Visibility;
         use crate::player::Body;
 
         let mut game = Game::new(1);
@@ -599,62 +630,43 @@ mod tests {
         game.get_mut_player(11).unwrap().body = Some(Body::with_color(3));
         game.get_mut_player(22).unwrap().body = Some(Body::with_color(4));
         game.get_mut_player(33).unwrap().body = Some(Body::with_color(3));
-        game.entity_types = Some(
-            EntityTypeRegistry::seal(vec![EntityType {
-                name: "example:beacon".to_owned(),
-                version: 1,
-                flags: 0,
-                content_hash: 0,
-                state_schema: Vec::new(),
-            }])
-            .unwrap(),
-        );
-        let types = game.entity_types.as_ref().unwrap();
-        let state = |visibility: &str, team: Option<i64>| {
-            let mut state = vec![GameConfigField {
-                name: "visibility".to_owned(),
-                value: FieldValue::Text(visibility.to_owned()),
-            }];
-            if let Some(team) = team {
-                state.push(GameConfigField {
-                    name: "team".to_owned(),
-                    value: FieldValue::Int(team),
-                });
-            }
-            state
+        let mut entity_type = EntityType {
+            name: "example:beacon".to_owned(),
+            version: 1,
+            visible_to: Visibility::SameWorld,
+            team: None,
+            content_hash: 0,
+            properties: Vec::new(),
         };
-        let world = game
-            .mod_entities
-            .create(types, 0, 1, 1, 4, 0, 0, 1, state("world", None))
-            .unwrap();
-        let owner1 = game
-            .mod_entities
-            .create(types, 0, 1, 1, 4, 0, 0, 1, state("owner", None))
-            .unwrap();
-        let owner2 = game
-            .mod_entities
-            .create(types, 0, 1, 2, 4, 0, 0, 1, state("owner", None))
-            .unwrap();
-        let team3 = game
-            .mod_entities
-            .create(types, 0, 1, 1, 4, 0, 0, 1, state("team", Some(3)))
-            .unwrap();
-        let team4 = game
-            .mod_entities
-            .create(types, 0, 1, 2, 4, 0, 0, 1, state("team", Some(4)))
-            .unwrap();
-        let remote_world = game
-            .mod_entities
-            .create(types, 0, 1, 1, 5, 0, 0, 1, state("world", None))
-            .unwrap();
-        let global = game
-            .mod_entities
-            .create(types, 0, 1, 1, 5, 0, 0, 1, state("global", None))
-            .unwrap();
-        let owner_remote = game
-            .mod_entities
-            .create(types, 0, 1, 1, 5, 0, 0, 1, state("owner", None))
-            .unwrap();
+        entity_type.content_hash =
+            crate::mod_entity::compute_object_type_content_hash(&entity_type);
+        game.entity_types = Some(EntityTypeRegistry::seal(vec![entity_type]).unwrap());
+        let types = game.entity_types.as_ref().unwrap().clone();
+        let create = |game: &mut Game, owner, world, visible_to, team| {
+            game.mod_entities
+                .create(
+                    &types,
+                    0,
+                    1,
+                    owner,
+                    world,
+                    0,
+                    0,
+                    1,
+                    visible_to,
+                    team,
+                    Vec::new(),
+                )
+                .unwrap()
+        };
+        let world = create(&mut game, 1, 4, Visibility::SameWorld, None);
+        let owner1 = create(&mut game, 1, 4, Visibility::Owner, None);
+        let owner2 = create(&mut game, 2, 4, Visibility::Owner, None);
+        let team3 = create(&mut game, 1, 4, Visibility::Team, Some(3));
+        let team4 = create(&mut game, 2, 4, Visibility::Team, Some(4));
+        let remote_world = create(&mut game, 1, 5, Visibility::SameWorld, None);
+        let global = create(&mut game, 1, 5, Visibility::Everyone, None);
+        let owner_remote = create(&mut game, 1, 5, Visibility::Owner, None);
 
         let visible = |bind: u8| {
             entity_snapshot_packets(&game, 4, bind)

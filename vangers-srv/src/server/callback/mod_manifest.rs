@@ -41,13 +41,17 @@ impl OnUpdate_ModManifest for Server {
             }
         };
 
-        if self
-            .clients
-            .iter()
-            .find(|client| client.id == client_id)
-            .is_none()
-        {
+        let Some(client) = self.clients.iter().find(|client| client.id == client_id) else {
             return Err(ModManifestHandlerError::ClientNotFound(client_id).into());
+        };
+        if !client.supports_mods {
+            warn!(
+                client_id,
+                "rejected mod manifest without VANGERS-MODS/2 capability"
+            );
+            return Ok(OnUpdateOk::Response(
+                ModManifestAck::rejected(0, 0, ModManifestRejectReason::Malformed).to_packet(),
+            ));
         }
 
         if self.get_game_by_clientid(client_id).is_some() {
@@ -67,6 +71,13 @@ impl OnUpdate_ModManifest for Server {
             if game.mod_manifest.same_content(&manifest) {
                 ModManifestAck::accepted(manifest.game_id, game.mod_manifest.hash)
             } else {
+                if let Some(detail) = game.mod_manifest.mismatch_detail(&manifest) {
+                    warn!(
+                        client_id,
+                        game_id = manifest.game_id,
+                        "manifest mismatch: {detail}"
+                    );
+                }
                 ModManifestAck::rejected(
                     manifest.game_id,
                     game.mod_manifest.hash,

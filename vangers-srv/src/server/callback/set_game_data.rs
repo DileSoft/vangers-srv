@@ -26,7 +26,7 @@ pub enum SetGameDataError {
     PlayerNotFound(ClientID),
     #[error("game with game_id `{0}` already configured")]
     AlreadyConfigured(u32),
-    #[error("client `{0}` sent a typed config without the game-config capability")]
+    #[error("client `{0}` sent VANGERS-GAMECONFIG/4 without the capability")]
     GameConfigUnsupported(ClientID),
     #[error("typed game config is invalid: {0}")]
     GameConfigInvalid(String),
@@ -85,12 +85,24 @@ impl OnUpdate_SetGameData for Server {
         };
         game.set_config(legacy, typed)
             .map_err(SetGameDataError::SliceToGameConfigParse)?;
-        // The client that configures the game becomes the host for declared
-        // host-authority entities. Host migration is a later hardening item.
+        // The client that configures the game becomes the host. Host migration
+        // follows the player on restore and replaces it after the restore TTL.
         game.host_client_id = Some(client_id);
         info!(
-            "changed config for game_id=`{}`: {:?}",
-            game.id, game.config
+            "changed config for game_id=`{}`: mode=`{}` slots={} settings={}",
+            game.id,
+            game.game_config
+                .as_ref()
+                .map(|config| config.mode_name.as_str())
+                .unwrap_or(""),
+            game.game_config
+                .as_ref()
+                .map(|config| config.slots.len())
+                .unwrap_or(0),
+            game.game_config
+                .as_ref()
+                .map(|config| config.settings_values.len())
+                .unwrap_or(0),
         );
         game.name = name.to_bytes_with_nul().to_vec();
 
@@ -102,7 +114,10 @@ impl OnUpdate_SetGameData for Server {
 mod tests {
     use super::*;
     use crate::game::{Config, Game, Type};
-    use crate::game_config::{GameConfig, GameConfigField};
+    use crate::game_config::{
+        Access, GameConfig, GameConfigAccess, GameConfigSettingSchema, GameConfigSettingValue,
+        GameConfigSlot,
+    };
     use crate::player::Player;
     use crate::protocol::{Action, NetTransportSend};
 
@@ -122,14 +137,47 @@ mod tests {
         let mut typed = GameConfig {
             mode_name: "example:snake".to_owned(),
             mode_version: 1,
-            rng_seed: 7,
-            rules_hash: 0,
-            fields: vec![
-                GameConfigField::int("checkpoints_number", 9),
-                GameConfigField::text("mode_label", "snake"),
+            slots: vec![GameConfigSlot {
+                slot: "checkpoint".to_owned(),
+                object_name: "example:snake_checkpoint".to_owned(),
+            }],
+            access: vec![GameConfigAccess::uniform("checkpoint", Access::Host)],
+            default_access: Access::Owner,
+            settings_schema: vec![
+                GameConfigSettingSchema {
+                    name: "checkpoints_number".to_owned(),
+                    field_type: 1,
+                    min_value: 1,
+                    max_value: 16,
+                    max_text: 256,
+                },
+                GameConfigSettingSchema {
+                    name: "mode_label".to_owned(),
+                    field_type: 3,
+                    min_value: 0,
+                    max_value: 0,
+                    max_text: 32,
+                },
             ],
+            settings_values: vec![
+                GameConfigSettingValue {
+                    name: "checkpoints_number".to_owned(),
+                    field_type: 1,
+                    int_value: 9,
+                    text_value: String::new(),
+                },
+                GameConfigSettingValue {
+                    name: "mode_label".to_owned(),
+                    field_type: 3,
+                    int_value: 0,
+                    text_value: "snake".to_owned(),
+                },
+            ],
+            mod_schema_hash: 0x55aa,
+            behavior_hash: 0xaa55,
+            rules_hash: 0,
         };
-        typed.recompute_hash();
+        typed.finalize();
         typed
     }
 
@@ -166,10 +214,11 @@ mod tests {
         assert!(game.config.is_some());
         assert_eq!(game.game_config.as_ref(), Some(&typed));
         assert_eq!(game.host_client_id, Some(client_id));
+        assert_eq!(game.game_config.as_ref().unwrap().slots.len(), 1);
     }
 
     #[test]
-    fn accepts_plain_legacy_with_union_padding() {
+    fn accepts_plain_legacy_with_union_padding_and_builds_v4_config() {
         let client_id = 7;
         let mut srv = server_with_attached_client(client_id, false);
         let legacy = Config {
@@ -192,7 +241,14 @@ mod tests {
         srv.set_game_data(&packet, client_id).unwrap();
         let game = srv.games.get_game_by_id(1).unwrap();
         assert!(game.config.is_some());
-        assert!(game.game_config.is_some());
+        let typed = game.game_config.as_ref().unwrap();
+        assert_eq!(typed.mode_name, "passembloss");
+        assert_eq!(typed.mode_version, 1);
+        assert!(typed.slots.is_empty());
+        assert_eq!(typed.default_access, Access::Owner);
+        let bytes = typed.to_bytes();
+        assert_eq!(&bytes[0..2], &4u16.to_le_bytes());
+        assert_eq!(GameConfig::from_bytes(&bytes).unwrap(), *typed);
     }
 
     #[test]
@@ -209,5 +265,22 @@ mod tests {
         ));
         let game = srv.games.get_game_by_id(1).unwrap();
         assert!(game.config.is_none());
+    }
+
+    #[test]
+    fn rejects_legacy_v1_typed_config_with_named_error() {
+        let client_id = 7;
+        let mut srv = server_with_attached_client(client_id, true);
+        let typed = typed_snake();
+        let mut bytes = packet_with_typed(&typed);
+        let typed_start = bytes.len() - typed.to_bytes().len();
+        bytes[typed_start] = 1;
+        let packet = Packet::new(Action::SET_GAME_DATA, &bytes);
+        let error = srv.set_game_data(&packet, client_id).unwrap_err();
+        assert!(matches!(
+            error,
+            OnUpdateError::SetGameDataError(SetGameDataError::GameConfigInvalid(_))
+        ));
+        assert!(error.to_string().contains("version 1"), "{error}");
     }
 }

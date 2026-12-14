@@ -86,6 +86,7 @@ pub enum Action {
     ENTITY_SNAPSHOT = 0xE0,
     Z_TIME_RESPONSE = 0xE3,
     HOST_CHANGED = 0xE6,
+    OBJECT_REJECTED = 0xE7,
 }
 
 impl Action {
