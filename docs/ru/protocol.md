@@ -51,7 +51,7 @@ body: список capability-токенов через запятую
 Текущий клиент отправляет:
 
 ```text
-VANGERS-MODS/1,VANGERS-GAMECONFIG/3,VANGERS-ENTITIES/3
+VANGERS-MODS/2,VANGERS-GAMECONFIG/4,VANGERS-OBJECTS/4
 ```
 
 Сервер отвечает:
@@ -67,9 +67,9 @@ body: u32 server_uptime * 256, затем распознанные токены
 | Токен | Флаг клиента |
 | --- | --- |
 | `VANGERS-UTF8/1` | `unicode_text` |
-| `VANGERS-MODS/1` | `supports_mods` |
-| `VANGERS-GAMECONFIG/3` | `supports_game_config` |
-| `VANGERS-ENTITIES/3` | `supports_entities` |
+| `VANGERS-MODS/2` | `supports_mods` |
+| `VANGERS-GAMECONFIG/4` | `supports_game_config` |
+| `VANGERS-OBJECTS/4` | `supports_objects` |
 
 Клиент ищет подстроку токена в дополнительных байтах. Клиент с загруженными
 модами отказывается подключаться, если сервер не вернул соответствующую
@@ -202,7 +202,7 @@ repeat:
   C-string "[Rust-SRV] <name>: <players> <M|V|P|R|?> <uptime>"
 ```
 
-Показываются только сконфигурированные игры. Клиент без `VANGERS-MODS/1` не
+Показываются только сконфигурированные игры. Клиент без `VANGERS-MODS/2` не
 видит игры с непустым манифестом.
 
 ### 5.4 Список игроков
@@ -279,7 +279,7 @@ i32 color
 
 Типизированная конфигурация принимается, только если:
 
-- клиент объявил `VANGERS-GAMECONFIG/3`;
+- клиент объявил `VANGERS-GAMECONFIG/4`;
 - legacy-блок длиннее 44 байт;
 - payload разбирается, объявленный хеш совпадает, политика authority валидна.
 

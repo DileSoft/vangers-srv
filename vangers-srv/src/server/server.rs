@@ -497,6 +497,46 @@ mod tests {
     }
 
     #[test]
+    fn expire_disconnected_host_promotes_replacement_and_notifies() {
+        use crate::client::test_client_with_queue;
+
+        use crate::client::ClientID;
+
+        let mut srv = Server::new(Default::default());
+        let host_id: ClientID = 11;
+        let other_id: ClientID = 22;
+        let (host, _host_rx) = test_client_with_queue(host_id, 16);
+        let (other, mut other_rx) = test_client_with_queue(other_id, 16);
+        srv.clients.push(host);
+        srv.clients.push(other);
+
+        let mut game = Game::new(1);
+        game.attach_player(Player::new(host_id));
+        let other_bind = game.attach_player(Player::new(other_id)).unwrap();
+        let world = Rc::new(RefCell::new(World::new(1, 100)));
+        game.worlds.push(Rc::clone(&world));
+        game.place_player(host_id, &world.borrow());
+        game.place_player(other_id, &world.borrow());
+        game.host_client_id = Some(host_id);
+        game.get_mut_player(host_id).unwrap().disconnected_until =
+            Some(Instant::now() - Duration::from_secs(1));
+        srv.games.insert(1, game);
+
+        srv.expire_disconnected_players();
+
+        let game = srv.games.get(&1).unwrap();
+        assert_eq!(game.host_client_id, Some(other_id));
+        assert!(game.get_player(host_id).is_none());
+        let mut changed = None;
+        while let Ok(bytes) = other_rx.try_recv() {
+            if bytes.len() >= 4 && bytes[2] == crate::protocol::Action::HOST_CHANGED as u8 {
+                changed = Some(bytes[3]);
+            }
+        }
+        assert_eq!(changed, Some(other_bind));
+    }
+
+    #[test]
     fn expire_disconnected_players_forces_close_after_ttl() {
         let mut srv = Server::new(Default::default());
         let mut game = Game::new(1);

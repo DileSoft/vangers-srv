@@ -1,577 +1,250 @@
-# Сущности модов и политика ретранслятора
+# Объекты модов и политика relay
 
 English version: [../mod-entities.md](../mod-entities.md).
 
-Этот документ описывает серверный слой модов: как клиент подтверждает набор
-модов, как фиксируются типы сущностей, как ретранслятор проверяет состояние,
-как применяются authority и видимость и как сущности переживают смену хоста.
-
-Клиентский Lua API описан в репозитории Vangers:
-`docs/scripting/network-mods.md`.
+Документ описывает серверный слой модов: как клиент подтверждает набор модов,
+как фиксируются типы объектов, как relay проверяет свойства, доступ и
+видимость, и как объекты переживают смену хоста. Клиентский Lua API описан в
+репозитории Vangers в `docs/scripting/network-mods.md`.
 
 ## 1. Модель доверия
 
-Сервер никогда не загружает файлы модов и не выполняет Lua. Он доверяет
+Сервер не загружает файлы модов и не исполняет Lua или TOML. Он доверяет
 клиенту только в рамках зафиксированного контракта:
 
-- манифест модов, объявленный до attach;
-- реестр типов сущностей, объявленный до attach;
-- типизированная конфигурация игры, объявленная хостом-конфигуратором;
-- схема состояния, которую несёт реестр типов;
-- политика ролей, которую несёт типизированная конфигурация.
+- манифест `VANGERS-MODS/2`, объявленный до attach;
+- реестр типов объектов `VANGERS-OBJECTS/4`, объявленный до attach;
+- типизированная конфигурация `VANGERS-GAMECONFIG/4` от хоста игры;
+- схема свойств в реестре типов;
+- политика слотов `slots`/`access`/`default_access` в конфигурации.
 
-Всё остальное проверяется в момент мутации:
+Всё остальное проверяется при изменении:
 
 | Проверка | Где |
 | --- | --- |
+| capability-токены | `server_time_query`, `mod_manifest`, `entity_types`, `attach_to_game`, `restore_connection` |
 | содержимое манифеста | `attach_to_game`, `restore_connection` |
-| содержимое реестра типов | `attach_to_game` |
-| символ/версия типа | `EntityStore::create` |
-| схема состояния | `validate_state` |
-| значения visibility/team | `validate_visibility` |
-| authority роли | `Game::authorize_entity` |
-| охват мира | `entity_create`, `entity_update` |
-| ревизия | `EntityStore::update` |
-| владелец legacy-объекта | `update_object`, `delete_object` |
+| содержимое реестра типов | `attach_to_game`, `restore_connection` |
+| символ/версия/content hash типа | `EntityTypeRegistry::seal`, `EntityStore::create` |
+| схема и лимиты свойств | `validate_properties` |
+| visible_to/team | кодек метаданных объекта |
+| доступ по слоту | `GameConfig::allows` / `Game::authorize_entity` |
+| мир и ревизия | `entity_create`, `entity_update`, `EntityStore::update` |
+| владение legacy-объектами | `update_object`, `delete_object` |
 
-Отклонённая мутация логируется. Пакета отказа на сущность нет; клиент видит,
-что сущность не появилась или не изменилась.
+Отклонённое изменение объекта отправляет вызывающему `OBJECT_REJECTED` и
+пишется в лог; ревизия при этом не меняется.
 
-## 2. Манифест модов
+## 2. Манифест модов (`VANGERS-MODS/2`)
 
 `MOD_MANIFEST` отправляется до `ATTACH_TO_GAME`. Сервер:
 
-1. разбирает и проверяет payload;
-2. пересчитывает aggregate hash;
-3. если `game_id == 0`, принимает и сохраняет манифест на клиенте;
-4. если `game_id != 0`, сравнивает с зафиксированным манифестом игры;
-5. отклоняет клиента, уже находящегося в игре.
+1. разбирает payload (`version = 2`);
+2. пересчитывает агрегатный `manifest_hash`;
+3. при `game_id == 0` принимает и запоминает манифест клиента;
+4. при `game_id != 0` сравнивает с зафиксированным манифестом игры и пишет в
+   лог первый отличающийся мод/поле;
+5. отклоняет запрос от клиента, уже находящегося в игре.
 
-Структура манифеста:
+Запись манифеста содержит `name`, `version`, `package_hash`, `flags`,
+`requires` (отсортированные capability-строки) и `dependencies`
+(`{name, op, version}`). Записи сортируются по `(name, version)`,
+зависимости — по `(name, op, version)`; зависимость хешируется как `name` при
+пустом `op` либо как `name op version`. Агрегатный `manifest_hash` — FNV-1a
+по name, version, package_hash, flags, requires и dependencies.
 
-```rust
-pub struct ModEntry {
-    pub name: String,
-    pub version: String,
-    pub content_hash: u64,
-    pub flags: u8,
-}
+Новая игра фиксирует манифест первого клиента. Несовпадение даёт
+`AttachToGameError::ModManifestMismatch` с именем мода и поля.
 
-pub struct ModManifest {
-    pub game_id: u32,
-    pub hash: u64,
-    pub entries: Vec<ModEntry>,
-}
-```
+`MOD_MANIFEST_ACK` (14 байт): `u8 status, u32 game_id, u64 expected_hash,
+u8 reason` (0 none, 1 unknown game, 2 mismatch, 3 in game, 4 malformed).
 
-Записи сортируются по `(name, version)` перед хешированием. Aggregate hash —
-FNV-1a по:
+## 3. Реестр типов объектов (`VANGERS-OBJECTS/4`)
 
-```text
-длина name + байты name
-длина version + байты version
-content_hash (u64 LE)
-flags (u8)
-```
-
-Per-mod `content_hash` вычисляется клиентом по фактическому каталогу мода:
-имя, entry path, версия, отсортированные зависимости и каждый обычный файл
-(относительный путь, размер, байты). Сервер считает его непрозрачным, но
-сравнивает.
-
-Новая игра фиксирует манифест первого клиента. Клиент с другим манифестом
-отклоняется с `AttachToGameError::ModManifestMismatch`.
-
-`MOD_MANIFEST_ACK`:
+`ENTITY_TYPES` отправляется до attach; payload — `u32 game_id` и
+закрытый реестр:
 
 ```text
-status: 1 accepted / 2 rejected
-game_id: u32
-expected_hash: u64
-reason: 0 none, 1 unknown game, 2 mismatch, 3 in game, 4 malformed
+u16 type_count
+для каждого типа, отсортированного по name:
+  string name
+  u16 version
+  u8 visible_to (1 same_world, 2 owner, 3 team, 4 everyone)
+  u8 has_team; u8 team (только при has_team = 1)
+  u16 property_count
+    string name
+    u8 type (1 int, 2 bool, 3 text)
+    u8 has_min; i64 min       (только для int)
+    u8 has_max; i64 max       (только для int)
+    u8 has_max_text; u16 max_text (только для text)
+    u8 required
+    u8 opaque
+  u64 content_hash
 ```
 
-## 3. Реестр типов сущностей
+`EntityTypeRegistry::seal` проверяет лимиты (256 типов, 64 свойства), имена,
+уникальность, типы, `min <= max`, `max_text` в `1..256`, считает и сверяет
+`content_hash` каждого типа (FNV-1a по нормализованной записи без самого
+хеша), сортирует типы и свойства и назначает символы `0..n` по порядку имён.
 
-`ENTITY_TYPES` также отправляется до attach. Реестр содержит каждый
-scripted-тип (кроме base), который может реплицироваться.
+Агрегатный хеш реестра — FNV-1a по отсортированным типам с их `content_hash`,
+схемой и `visible_to`/`team`. `ENTITY_TYPES_ACK` (11 байт) возвращает
+`status`, `count`, `hash`. Новая игра фиксирует реестр; несовпадение даёт
+ошибку с именем типа/свойства.
 
-```rust
-pub struct EntityType {
-    pub name: String,
-    pub version: u16,
-    pub flags: u8,
-    pub content_hash: u64,
-    pub state_schema: Vec<EntityFieldSchema>,
-}
+## 4. Конфигурация игры и доступ (`VANGERS-GAMECONFIG/4`)
 
-pub struct EntityFieldSchema {
-    pub name: String,
-    pub field_type: EntityFieldType, // Int, Bool, Text
-    pub min_value: i64,
-    pub max_value: i64,
-    pub max_text: u16,
-    pub required: bool,
-    pub opaque: bool,
-}
-```
-
-`EntityTypeRegistry::seal`:
-
-- ограничивает число типов 256;
-- проверяет имена (непустые, не более 96 байт, без NUL);
-- ограничивает схему 64 полями;
-- проверяет имена полей и их уникальность;
-- проверяет лимиты текста (`1..256`);
-- проверяет `min <= max`;
-- сортирует типы по имени;
-- назначает символы `0..n` в порядке сортировки;
-- отклоняет дубликаты имён.
-
-Хеш реестра — FNV-1a по отсортированным типам:
-
-```text
-количество типов
-для каждого типа:
-  name, version, flags, content_hash
-  количество полей схемы
-  для каждого поля:
-    name, type tag, min, max, max_text, flags
-```
-
-Сервер сравнивает весь реестр, включая схему и content hash. Изменённое
-определение типа с тем же именем/версией всё равно является несовпадением.
-
-`ENTITY_TYPES_ACK`:
-
-```text
-status: 1 accepted / 2 rejected
-count: u16
-hash: u64
-```
-
-Новая игра фиксирует реестр первого клиента. Клиент с другим реестром
-отклоняется с `AttachToGameError::EntityTypeMismatch`.
-
-## 4. Типизированная конфигурация и authority
-
-`SET_GAME_DATA` несёт legacy-конфигурацию и необязательную типизированную:
+`SET_GAME_DATA` несёт legacy-конфигурацию и, если клиент объявил
+`VANGERS-GAMECONFIG/4`, типизированный `/4` payload. Если типизированная
+часть не передана, сервер синтезирует `/4` из `ServerData` (настройки базового
+режима, пустые slots/access, нулевые хеши модов).
 
 ```rust
 pub struct GameConfig {
     pub mode_name: String,
     pub mode_version: u16,
-    pub rng_seed: u64,
-    pub rules_hash: u64,
-    pub fields: Vec<GameConfigField>,
-}
-
-pub struct GameConfigField {
-    pub name: String,
-    pub value: FieldValue, // Int(i64), Bool(bool), Text(String)
-}
-```
-
-Сервер:
-
-- разбирает типизированный payload и проверяет объявленный FNV-хеш;
-- сортирует поля по имени и пересчитывает хеш;
-- отклоняет trailing bytes, слишком много полей, слишком длинные имена/текст и
-  неподдерживаемые версии;
-- разбирает зарезервированные поля authority;
-- сохраняет конфигурацию один раз на игру;
-- записывает клиента-конфигуратора как `host_client_id`.
-
-### 4.1 Зарезервированные поля authority
-
-| Поле | Значение |
-| --- | --- |
-| `authority` | политика по умолчанию: `self`, `host` или `shared` |
-| `authority.role_field` | поле состояния с ролью; по умолчанию `role` |
-| `authority.<role>.create` | политика создания для роли |
-| `authority.<role>.update` | политика обновления для роли |
-| `authority.<role>.delete` | политика удаления для роли |
-
-Правила:
-
-- по умолчанию `self`, если поле `authority` отсутствует;
-- роль без явного правила использует значение по умолчанию;
-- имена ролей — идентификаторы (`A-Z a-z 0-9 _`), не более 32 байт;
-- операции — ровно `create`, `update`, `delete`;
-- значения — текст и ровно `self`, `host` или `shared`;
-- некорректные поля отклоняют типизированную конфигурацию.
-
-Остальные поля сервер не интерпретирует. Они хранятся и отдаются клиентам.
-
-### 4.2 Семантика authority
-
-```rust
-pub enum Authority {
-    SelfOnly, // create: любой; update/delete: только владелец
-    Host,     // только клиент-конфигуратор
-    Shared,   // любой в игре
+    pub slots: Vec<GameConfigSlot>,          // { slot, object_name }
+    pub access: Vec<GameConfigAccess>,       // { slot, create, update, delete }
+    pub default_access: Access,
+    pub settings_schema: Vec<GameConfigSettingSchema>,
+    pub settings_values: Vec<GameConfigSettingValue>,
+    pub mod_schema_hash: u64,
+    pub behavior_hash: u64,
+    pub rules_hash: u64,                     // вычисляется локально, не на проводе
 }
 ```
 
-`Game::authorize_entity`:
+`Access`: `owner` (1), `host` (2), `everyone` (3). Сервер интерпретирует
+только `slots`, `access` и `default_access`; settings и хеши проверяются,
+хранятся и отдаются. Зарезервированных полей `authority.*` и
+`mode_schema_hash` в `/4` нет.
+
+### 4.1 Семантика доступа
+
+| Access | Create | Update | Delete |
+| --- | --- | --- | --- |
+| `owner` | любой игрок; создатель — owner | owner | owner |
+| `host` | host | host | host |
+| `everyone` | любой игрок | любой игрок | любой игрок |
+
+- Тип, не объявленный ни в одном слоте (side-мод), использует
+  `default_access`.
+- Объекты `owner`/`team`/`everyone` обновляются между мирами; объект
+  `same_world` обновляет только игрок в его мире.
+- Delete мир не проверяет.
+- Тип объекта нельзя сменить при update, поэтому слот/доступ нельзя обойти
+  переписыванием полей.
+
+Клиент, вызвавший `SET_GAME_DATA`, становится `host_client_id`.
+
+## 5. Хранилище объектов
 
 ```rust
-match authority {
-    Authority::Host => self.host_client_id == Some(client_id),
-    Authority::SelfOnly => operation == EntityOperation::Create || owner == bind,
-    Authority::Shared => true,
-}
-```
-
-Для update обработчик проверяет **и** сохранённую роль, **и** входящую:
-
-```rust
-for role in [&stored_role, &new_role] {
-    if !game.authorize_entity(client_id, bind, Update, role, owner) {
-        return Err(NotAuthoritative);
-    }
-}
-```
-
-Это не даёт клиенту переписать поле роли и обойти host-only политику. Delete
-проверяет сохранённую роль. Create проверяет входящую роль и игнорирует
-`owner`, потому что создатель становится владельцем.
-
-## 5. Хранилище сущностей
-
-`EntityStore` — принадлежащая серверу карта:
-
-```rust
-pub struct EntityId {
-    pub index: u32,
-    pub generation: u16,
-}
-
 pub struct ModEntity {
-    pub id: EntityId,
+    pub id: EntityId,           // (generation << 32) | index
     pub type_symbol: u16,
     pub type_version: u16,
-    pub owner: u8,
+    pub owner: u8,              // станция / bind id игрока
     pub world: u16,
     pub x: i32,
     pub y: i32,
     pub radius: i16,
     pub revision: u32,
-    pub state: Vec<GameConfigField>,
-    pub client_seq: u32, // не отправляется по сети
+    pub visible_to: Visibility, // SameWorld/Owner/Team/Everyone
+    pub team: Option<u8>,
+    pub properties: Vec<GameConfigField>,
+    pub client_seq: u32,        // идемпотентность; не входит в запись wire
 }
 ```
 
-### 5.1 Id и поколения
+- `index` выдаётся из free list или монотонно; `generation` начинается с 1 и
+  увеличивается при переиспользовании индекса после delete.
+- Живых объектов не больше 4096.
+- `create_sequenced` идемпотентен по `(owner, client_seq)`: повтор возвращает
+  существующий объект и повторно отправляет `ENTITY_CREATED`. Отклонённый
+  create не расходует sequence.
+- `update` требует `revision == stored.revision` (`stale_revision` иначе),
+  проверяет свойства и метаданные и увеличивает ревизию только при успехе.
+- `delete` удаляет объект и его sequence mapping, увеличивает generation и
+  пишет событие.
 
-- `index` выделяется из free list или монотонного счётчика.
-- `generation` начинается с 1 и увеличивается при переиспользовании индекса
-  после delete.
-- Wire id — `(generation << 32) | index`.
-- Удалённый id больше никогда не валиден; переиспользованный индекс получает
-  новое поколение.
-- Сервер ограничивает число живых сущностей 4096.
+### 5.1 Проверка свойств
 
-### 5.2 Create
+`validate_properties` ограничивает список 64 свойствами, отклоняет пустые/
+длинные/NUL/дублирующиеся имена, для типа со схемой требует объявленные
+свойства и совпадение типа (`int`/`bool`/`text`; bool только 0/1), проверяет
+диапазон `[min, max]` и длину текста для не-opaque свойств и наличие всех
+`required`. Ошибки отображаются в коды `property_violation`,
+`unknown_object_type`, `limit_exceeded`.
 
-`EntityStore::create`:
+### 5.2 Журнал событий
 
-1. проверяет лимит живых сущностей;
-2. ищет символ и версию типа;
-3. проверяет состояние по схеме;
-4. проверяет `visibility` и `team`;
-5. выделяет id;
-6. сохраняет запись с `revision = 1`;
-7. добавляет событие `Create`.
+Каждое успешное create/update/delete добавляет событие с полной записью
+объекта; хранится ограниченное окно (4096) со свёрткой в компактную базу,
+rolling-хешем и replay для диагностики/тестов.
 
-`create_sequenced` добавляет идемпотентность:
+## 6. Обработчики relay
 
-- если `(owner, client_seq)` уже указывает на живую сущность, вернуть её;
-- иначе создать и запомнить соответствие;
-- delete удаляет соответствие, поэтому более поздний create с той же
-  последовательностью может создать новую запись.
-
-Отклонённый create никогда не расходует client sequence, потому что
-соответствие записывается только после успешного create.
-
-### 5.3 Update
-
-`EntityStore::update`:
-
-1. находит сущность;
-2. требует `revision == stored.revision`;
-3. проверяет состояние и visibility;
-4. заменяет позицию/радиус/состояние;
-5. увеличивает ревизию (saturating);
-6. добавляет событие `Update`.
-
-Отклонённое обновление оставляет ревизию неизменной.
-
-Сервер ожидает полное состояние. Клиентский мост C++ объединяет частичные
-Lua-обновления с сохранённым состоянием перед отправкой, поэтому Lua
-`update({ state = { hold_ms = 1 } })` становится полной записью на проводе.
-
-### 5.4 Delete
-
-`EntityStore::delete`:
-
-1. удаляет сущность;
-2. удаляет её соответствие `(owner, client_seq)`;
-3. увеличивает поколение индекса;
-4. кладёт индекс в free list;
-5. добавляет событие `Delete` с удалённой записью.
-
-### 5.5 Проверка состояния
-
-`validate_state`:
-
-- ограничивает число полей 64;
-- отклоняет пустые/слишком длинные/дублирующиеся/NUL-имена полей;
-- если у типа нет схемы, принимает legacy-общие лимиты;
-- иначе каждое поле должно быть объявлено;
-- тип значения должен совпадать со схемой;
-- целые без `opaque` должны быть в `[min, max]`;
-- текст без `opaque` должен быть не длиннее `max_text` байт;
-- каждое `required` поле должно присутствовать.
-
-`validate_visibility`:
-
-- `visibility` должен быть текстом и одним из `world`, `owner`, `team`,
-  `global`;
-- `team` должен быть целым `0..31`.
-
-Тип с пустой схемой сохраняет legacy-поведение. Поэтому мод может
-реплицировать тип до объявления схемы, но объявленная схема строгая.
-
-### 5.6 Журнал событий и replay
-
-Каждый успешный create/update/delete добавляет:
-
-```rust
-pub struct EntityEvent {
-    pub seq: u64,
-    pub kind: EntityEventKind, // Create, Update, Delete
-    pub entity: ModEntity,
-}
-```
-
-Хранилище держит:
-
-- `event_hash` — rolling FNV по каноническим событиям;
-- `next_event_seq`;
-- `events` — хранимое окно;
-- `retained_base` — компактная база после сжатия;
-- `dropped_events`.
-
-Когда хранимое окно превышает 4096 событий, старая половина складывается в
-компактный базовый снапшот. `replay` восстанавливает из полного журнала;
-`replay_retained` — из базы плюс хранимое окно. `hash_events` обнаруживает
-расходящийся поток.
-
-Журнал не отдаётся по сети. Это фундамент диагностики/replay; wire-level replay
-клиент — будущая работа.
-
-## 6. Обработчики ретрансляции
-
-### 6.1 Create
-
-`entity_create`:
-
-1. разбирает запрос;
-2. требует игрока в игре и мире;
-3. требует закрытый реестр типов;
-4. читает роль из входящего состояния;
-5. отклоняет несовпадение мира, кроме случая, когда клиент — хост и authority
-   создания роли — `Host` (подготовка мира следующей стадии);
-6. проверяет authority создания;
-7. вызывает `create_sequenced`;
-8. сериализует сохранённую запись;
-9. отправляет `ENTITY_CREATED` каждому видимому игроку, включая отправителя.
-
-### 6.2 Update
-
-`entity_update`:
-
-1. разбирает запрос;
-2. требует игрока в игре и мире;
-3. находит сохранённую сущность;
-4. читает сохранённую и входящую роли;
-5. отклоняет world-сущность вне мира игрока;
-6. проверяет authority обновления для обеих ролей;
-7. вызывает `EntityStore::update`;
-8. отправляет `ENTITY_UPDATED` каждому видимому игроку, включая отправителя.
-
-Owner/team/global сущности можно обновлять между мирами. Delete не проверяет
-мир.
-
-### 6.3 Delete
-
-`entity_delete`:
-
-1. разбирает id;
-2. требует игрока в игре и мире;
-3. находит сохранённую сущность;
-4. читает сохранённую роль;
-5. проверяет authority удаления;
-6. удаляет сущность;
-7. отправляет `ENTITY_REMOVED` (`u64 id`) каждому видимому игроку, включая
-   отправителя.
-
-### 6.4 Снапшот
-
-Когда клиент входит в мир и поддерживает сущности, `SET_WORLD` отправляет по
-одному `ENTITY_SNAPSHOT` на каждую видимую запись:
-
-- `world`-сущности, у которых `world` равен запрошенному миру;
-- `owner`/`team`/`global`-сущности, видимые входящей станции, независимо от
-  мира.
-
-Снапшот отправляется после `WORLD_SNAPSHOT_END` и не оборачивается в legacy-пару
-begin/end. Клиент трактует запись снапшота как `entity_created`.
+- **Create** проверяет capability, игру/мир, символ/версию типа, правило
+  другого мира для хоста, доступ слота на create и свойства, затем вызывает
+  `create_sequenced`. Успех рассылает видимым игрокам (включая создателя)
+  `ENTITY_CREATED` = `u32 client_seq` + полная запись. Ошибка возвращает
+  `OBJECT_REJECTED` с operation=1 и `client_seq`.
+- **Update** проверяет существование, ревизию, `same_world`-мир и доступ
+  сохранённого типа, свойства и увеличивает ревизию. Успех рассылает
+  `ENTITY_UPDATED`, ошибка — `OBJECT_REJECTED` operation=2 с `object_id`.
+- **Delete** проверяет существование и доступ delete сохранённого типа (мир не
+  проверяется). Успех рассылает `ENTITY_REMOVED` (`u64 id`), ошибка —
+  `OBJECT_REJECTED` operation=3.
+- **Snapshot** при `SET_WORLD` отправляет по одному `ENTITY_SNAPSHOT` на
+  видимый объект: `same_world` из запрошенного мира и `owner`/`team`/
+  `everyone` независимо от мира. Новый хост также получает видимые snapshot
+  после `HOST_CHANGED`.
 
 ## 7. Видимость
 
-`ModEntity::visibility()` читает поле состояния `visibility`:
+Верхнеуровневые `visible_to` и опциональный `team` управляют рассылкой:
 
-| Значение | Фильтр |
-| --- | --- |
-| `world` (по умолчанию) | игроки в `entity.world` |
-| `owner` | `entity.owner == viewer_bind` |
-| `team` | команда получателя == явный `team` или цвет тела владельца |
-| `global` | все игроки |
+| Значение | Кому | Мир |
+| --- | --- | --- |
+| `same_world` (default) | игроки в мире объекта | текущий |
+| `owner` | владелец (станция) | между мирами |
+| `team` | явный `team` или цвет owner | между мирами |
+| `everyone` | все в игре | между мирами |
 
-`Game::team_of(bind)` использует цвет тела игрока. Если тела нет, команда — `0`.
-
-`Game::entity_visible_to(entity, viewer_bind)`:
-
-```rust
-match entity.visibility() {
-    Visibility::World => true, // фильтрацию по миру делает вызывающий
-    Visibility::Owner => entity.owner == viewer_bind,
-    Visibility::Team => {
-        let team = entity.team().unwrap_or_else(|| team_of(entity.owner));
-        team_of(viewer_bind) == team
-    }
-    Visibility::Global => true,
-}
-```
-
-`Server::notify_world_entity`:
-
-- для `world` выбирает игроков в `entity.world`;
-- для остальных значений начинает со всех игроков игры;
-- фильтрует по `entity_visible_to`;
-- отправляет пакет.
-
-Сервер никогда не отправляет сущность игроку вне игры. Фильтрация по миру
-отделена от authority; игрок может иметь право обновлять сущность, но не видеть
-её, если видимость его исключает.
+`Game::entity_visible_to` применяется к broadcast и snapshot.
 
 ## 8. Смена хоста и очистка
 
-### 8.1 Замена хоста
+- Хост — клиент, настроивший игру через `SET_GAME_DATA`.
+- При обрыве TCP игрок сохраняется 60 секунд для restore.
+- `RESTORE_CONNECTION` проверяет capability, манифест и реестр типов,
+  перепривязывает игрока по станции, сбрасывает дедлайн и переносит роль хоста
+  на новый client id, если игрок был хостом.
+- По истечении окна или при `CLOSE_SOCKET` `replace_host` выбирает первого
+  оставшегося игрока в мире (fallback — порядок входа), рассылает
+  `HOST_CHANGED` и отправляет новому хосту видимые `ENTITY_SNAPSHOT`.
+- При выходе удаляются объекты, у которых delete-access слота равен `owner`;
+  объекты `host`/`everyone` переживают смену хоста. Остальным видимым игрокам
+  рассылается `ENTITY_REMOVED`.
+- Выход только из мира роль хоста не меняет.
 
-`Game::replace_host(departed)`:
+Durable state должно жить в replicated objects, а не в Lua locals.
 
-- возвращает `None`, если уходящий клиент не хост;
-- выбирает первого оставшегося игрока с миром;
-- иначе первого оставшегося игрока по порядку входа;
-- обновляет `host_client_id`;
-- возвращает `(new_client_id, new_bind)`.
-
-`close_socket` рассылает `HOST_CHANGED` с новым bind. Клиент использует его,
-чтобы установить `network_game_is_host`; Lua-режим видит `ctx.host == true` и
-запускает `on_host_start`.
-
-### 8.2 Очистка сущностей
-
-При полном отключении (`close_socket`):
-
-1. `leave_world` очищает legacy-объекты;
-2. игрок удаляется;
-3. при необходимости заменяется хост;
-4. `EntityStore::owned_by(player_bind)` фильтруется по объявленному authority
-   удаления:
-   - удаляются только роли, у которых authority удаления — `SelfOnly`;
-   - host/shared сущности выживают;
-5. `ENTITY_REMOVED` отправляется видимым оставшимся игрокам для каждой
-   удалённой записи;
-6. игра удаляется, если игроков не осталось.
-
-Поэтому чекпоинт, созданный хостом, переживает смену хоста, а self-прогресс
-игрока очищается.
-
-### 8.3 Восстановление
-
-Переподключение в течение 60-секундного TTL использует `RESTORE_CONNECTION`:
-
-- манифест должен совпадать;
-- игрок находится по bind id;
-- `client_id` переносится;
-- `disconnected_until` очищается;
-- `host_client_id` следует за игроком;
-- строка старого клиента удаляется.
-
-Во время окна восстановления очистка сущностей не выполняется.
-
-## 9. Ошибки
-
-| Ошибка | Значение |
-| --- | --- |
-| `NotInGame` | у клиента нет игры |
-| `NoTypes` | у игры нет закрытого реестра |
-| `NoWorld` | у клиента нет мира |
-| `WrongWorld` | мир сущности отличается от мира игрока |
-| `UnknownType` | символа типа нет в реестре |
-| `TypeVersion` | несовпадение версии типа |
-| `UnknownEntity` | id не существует (или несовпадение ревизии) |
-| `Full` | достигнуто 4096 живых сущностей |
-| `TooManyFields` | больше 64 полей состояния |
-| `DuplicateField` | дубликат/пустое/слишком длинное имя поля |
-| `UnknownField` | поле не объявлено схемой |
-| `FieldTypeMismatch` | тип значения не совпадает со схемой |
-| `FieldOutOfRange` | целое вне `[min, max]` |
-| `FieldTextTooLong` | текст длиннее `max_text` |
-| `MissingRequiredField` | отсутствует обязательное поле |
-| `InvalidVisibility` | visibility не world/owner/team/global |
-| `InvalidTeam` | team не `0..31` |
-| `NotAuthoritative` | политика роли отклоняет операцию |
-
-Сервер логирует ошибку. Обработчики сущностей не отправляют пакет отказа.
-
-## 10. Лимиты
+## 9. Лимиты
 
 | Лимит | Значение |
 | --- | --- |
-| Записей манифеста | 64 |
-| Имя/версия манифеста | 96 / 32 байта |
-| Типов сущностей | 256 |
-| Имя типа сущности | 96 байт |
-| Полей схемы | 64 |
-| Полей состояния | 64 |
-| Имя поля | 96 байт |
-| Текст поля | 256 байт |
-| Живых сущностей | 4096 |
+| Записи манифеста | 64 |
+| Имя/версия мода | 96 / 32 байт |
+| requires / dependencies | 64 / 64 |
+| op / версия зависимости | 8 / 32 байт |
+| Типы объектов | 256 |
+| Имя типа / размер реестра | 96 байт / 32767 байт |
+| Свойств в схеме/объекте | 64 / 64 |
+| Имя/текст свойства | 96 / 256 байт |
+| Живых объектов | 4096 |
 | Хранимых событий | 4096 |
-| Полей типизированной конфигурации | 64 |
-| Имя/текст конфигурации | 64 / 256 байт |
-| Роль authority | 32 байта |
-
-## 11. Тесты
-
-Серверные unit-тесты покрывают:
-
-- round-trip манифеста, независимость хеша от порядка, подмену хеша,
-  усечённые и trailing payload;
-- закрытие реестра типов, сортировку символов, изменение content hash;
-- round-trip типизированной конфигурации, подмену хеша, trailing bytes, разбор
-  authority;
-- идемпотентные create, проверку ревизии, переиспользование поколений;
-- проверку схемы (required, type, range, text, unknown, duplicate);
-- применение authority (host/self/shared, межмировые, перезапись роли);
-- фильтрацию видимости (owner/world/team/global);
-- замену хоста и очистку self-сущностей;
-- хеш журнала событий, replay и сжатие;
-- двухклиентный acceptance-тест snake.
-
-См. [testing.md](testing.md).
+| Слоты / правила доступа | 64 / 64 |
+| Настройки конфигурации | 64 |
+| Имя/текст настройки | 64 / 256 байт |

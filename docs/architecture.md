@@ -91,11 +91,11 @@ an I/O error.
 | `connection` | `Connected`, `Authenticated(protocol)`, `Disconnected`, `Updated(packet)` |
 | `protocol` | negotiated protocol (currently 6) |
 | `unicode_text` | `VANGERS-UTF8/1` accepted |
-| `supports_mods` | `VANGERS-MODS/1` accepted |
-| `supports_game_config` | `VANGERS-GAMECONFIG/3` accepted |
-| `supports_entities` | `VANGERS-ENTITIES/3` accepted |
+| `supports_mods` | `VANGERS-MODS/2` accepted |
+| `supports_game_config` | `VANGERS-GAMECONFIG/4` accepted |
+| `supports_objects` | `VANGERS-OBJECTS/4` accepted |
 | `mod_manifest` | last accepted manifest |
-| `pending_entity_types` | type registry offered before attach |
+| `pending_entity_types` | object type registry offered before attach |
 | outbound queues | reliable queue, latest server time, latest per-object updates |
 
 Capabilities are latched only while the client is **not** in a game. The
@@ -146,12 +146,11 @@ It selects over:
 | `worlds` | shared `Rc<RefCell<World>>` list |
 | `birth_time` | server uptime at creation |
 | `config` | legacy protocol-6 config |
-| `game_config` | typed config (mode, seed, rules hash, fields) |
+| `game_config` | `VANGERS-GAMECONFIG/4` (mode, slots, access, settings, hashes) |
 | `host_client_id` | configuring client |
-| `authority` | parsed authority policy |
-| `mod_manifest` | frozen manifest |
-| `entity_types` | frozen sealed type registry |
-| `mod_entities` | replicated entity store |
+| `mod_manifest` | frozen `VANGERS-MODS/2` manifest |
+| `entity_types` | frozen sealed `VANGERS-OBJECTS/4` registry |
+| `mod_entities` | replicated object store |
 | `vanjects` | legacy objects by network id |
 
 A game is created by `ATTACH_TO_GAME` with game id `0`. The first client's
@@ -204,20 +203,21 @@ and routes them by world and ownership. See
 
 ### 5.5 Mod entities
 
-`Game::mod_entities` is an `EntityStore`:
+`Game::mod_entities` is an `EntityStore` for `VANGERS-OBJECTS/4`:
 
 - server-assigned `(index, generation)` ids;
 - type symbol/version;
 - owner station;
 - world, x, y, radius;
 - revision;
-- validated state fields;
+- top-level `visible_to` and optional `team`;
+- validated `properties` and their schema;
 - idempotent `(owner, client_seq)` creates;
 - a bounded mutation log.
 
 The store is independent from legacy vanjects. The two channels coexist; a
 modded game uses both (players, shells and items are legacy vanjects; mod
-objects are entities).
+objects use the `/4` channel).
 
 ## 6. Routing helpers
 
@@ -229,20 +229,20 @@ objects are entities).
 | `notify_game(client_id, packet)` | all players in the game except the caller |
 | `notify_all(client_id, packet)` | all players in the game, including the caller |
 | `notify_world(client_id, world, packet, include_sender)` | players whose `player.world.id == world` |
-| `notify_world_entity(client_id, world, entity, packet, include_sender)` | world-scoped or cross-world according to `entity.visibility()`, then filtered by `Game::entity_visible_to` |
+| `notify_world_entity(client_id, world, entity, packet, include_sender)` | world-scoped or cross-world according to `entity.visible_to`, then filtered by `Game::entity_visible_to` |
 | `notify_game_realtime_update` | game-wide `UPDATE_OBJECT` through the coalescing slot |
 | `notify_world_realtime_update` | world-scoped `UPDATE_OBJECT` through the coalescing slot |
 
-`notify_world_entity` is the mod-entity path. For `visibility = "world"` it
-first selects players in `entity.world`; for `owner`, `team` and `global` it
+`notify_world_entity` is the mod-object path. For `visible_to = same_world` it
+first selects players in `entity.world`; for `owner`, `team` and `everyone` it
 starts from all players in the game. It then applies `entity_visible_to`:
 
-- `world` -> true (world filtering already happened);
+- `same_world` -> true (world filtering already happened);
 - `owner` -> `entity.owner == viewer_bind`;
-- `team` -> same team as the owner, using the viewer's body color;
-- `global` -> true.
+- `team` -> explicit `entity.team` or owner's body color;
+- `everyone` -> true.
 
-The server never sends an entity to a player who is not in the game.
+The server never sends an object to a player who is not in the game.
 
 ## 7. Snapshots
 
@@ -258,9 +258,9 @@ The server never sends an entity to a player who is not in the game.
 8. replay of legacy vanjects in the world, sorted by type order and id:
    `VANGER`, `SLOT`, `DEVICE`, `SHELL`, `STUFF`, `SENSOR`;
 9. `WORLD_SNAPSHOT_END`;
-10. if the client supports entities, `ENTITY_SNAPSHOT` for every visible entity
-    (world entities of the requested world, cross-world owner/team/global
-    entities).
+10. if the client supports `VANGERS-OBJECTS/4`, `ENTITY_SNAPSHOT` for every
+    visible object (`same_world` objects of the requested world, cross-world
+    `owner`/`team`/`everyone` objects).
 
 The legacy snapshot excludes the joining player's own VANGER/SLOT/DEVICE/SHELL
 records and includes world STUFF and single-byte SENSOR records. The entity
@@ -321,7 +321,8 @@ When a TCP connection closes:
 A new connection may send `RESTORE_CONNECTION` with `(game_id, player_id)`.
 The server:
 
-- checks that the new client's mod manifest matches the game;
+- checks that the new client's capabilities, mod manifest and object registry
+  match the game;
 - finds the player by bind id;
 - moves the player to the new client id;
 - clears `disconnected_until`;
@@ -341,14 +342,14 @@ whose deadline passed. `CLOSE_SOCKET` can also be sent explicitly.
 3. stores a `RemovedPlayer` snapshot for the results page;
 4. removes the player from the game;
 5. if the player was the host, `replace_host` promotes the first remaining
-   player in a world (fallback: first in join order) and broadcasts
-   `HOST_CHANGED`;
-6. removes only entities whose declared delete authority is `SelfOnly`;
-7. broadcasts `ENTITY_REMOVED` for those entities to visible players;
+   player in a world (fallback: first in join order), broadcasts
+   `HOST_CHANGED` and sends visible `ENTITY_SNAPSHOT` records to the new host;
+6. removes only owned objects whose slot delete access is `owner`;
+7. broadcasts `ENTITY_REMOVED` for those objects to visible players;
 8. removes the game if no players remain.
 
-Host/shared entities (checkpoints, shared results, timers) survive the owner's
-disconnect; self-owned progress is cleaned up.
+Host/everyone objects (checkpoints, shared results, timers) survive the
+owner's disconnect; owner-only progress is cleaned up.
 
 ## 11. Host model
 
@@ -356,15 +357,15 @@ The host is the client that configured the game with `SET_GAME_DATA`. It is not
 the first player and not the TCP listener.
 
 - `host_client_id` is stored on the game.
-- Host-authority entity creates/updates/deletes are accepted only from that
-  client.
+- Slot access `host` accepts create/update/delete only from that client.
 - If the host disconnects, the player stays for the 60-second restore window;
   a reconnect keeps the host role.
 - When the window expires (or `CLOSE_SOCKET` is sent), `replace_host` chooses a
-  replacement and `HOST_CHANGED` tells the clients the new station.
+  replacement, broadcasts `HOST_CHANGED` and sends a visible object snapshot to
+  the new host.
 - Leaving only the current world does not change the host.
 
-The server does not run the mode; it only enforces the role policy and tells
+The server does not run the mode; it only enforces slot access and tells
 clients who is authoritative.
 
 ## 12. Persistence and lifetime
@@ -387,16 +388,16 @@ The server trusts a client with:
 
 - its own player body/name/position;
 - its own legacy vanject updates (subject to owner/world checks);
-- its own mod entity intents (subject to manifest/type/config/authority/schema
-  checks).
+- its own mod object intents (subject to manifest/type/config/slot-access/
+  schema checks).
 
 The server does not trust:
 
 - a mod manifest that differs from the frozen one;
-- an entity type registry that differs from the frozen one;
-- an entity state that violates the declared schema;
-- a role that violates the declared authority;
-- an entity update with a stale revision;
+- an object type registry that differs from the frozen one;
+- object properties that violate the declared schema;
+- an operation denied by the slot access policy;
+- an object update with a stale revision;
 - a legacy object update from a non-owner or another world.
 
 Hard limits:
@@ -406,14 +407,14 @@ Hard limits:
 | Player slots per game | 30 (`1..30`) |
 | Outbound reliable queue | 1000 packets |
 | Mod manifest entries | 64 |
-| Entity types | 256 |
-| Live entities | 4096 |
-| Entity state fields | 64 |
-| Entity schema fields | 64 |
+| Object types | 256 |
+| Live objects | 4096 |
+| Object properties | 64 |
+| Schema properties per type | 64 |
 | Retained entity events | 4096 |
-| Typed config fields | 64 |
+| Config slots / settings | 64 / 64 |
 
-The entity event log is compacted in batches when it exceeds 4096 events; older
+The object event log is compacted in batches when it exceeds 4096 events; older
 events are folded into a compact base snapshot. This is for diagnostics/replay
 validation, not a client-visible history.
 
@@ -429,4 +430,5 @@ validation, not a client-visible history.
 - A client that advertises the extensions must install exactly the same mod
   files and type registry.
 - The server does not validate the typed config's gameplay meaning; it only
-  parses the reserved authority fields and stores/serves the rest.
+  validates slots/access/settings structure, enforces `slots`/`access`, and
+  stores/serves settings and aggregate hashes.

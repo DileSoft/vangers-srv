@@ -84,7 +84,7 @@ impl OnUpdate_SetGameData for Server {
             None
         };
         game.set_config(legacy, typed)
-            .map_err(SetGameDataError::SliceToGameConfigParse)?;
+            .map_err(SetGameDataError::GameConfigInvalid)?;
         // The client that configures the game becomes the host. Host migration
         // follows the player on restore and replaces it after the restore TTL.
         game.host_client_id = Some(client_id);

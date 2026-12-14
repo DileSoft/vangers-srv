@@ -7,8 +7,8 @@ relay server for Vangers multiplayer. It documents what the server does today,
 not a planned protocol or a future feature set.
 
 The server is a **relay**, not a game simulator. It owns the game/player/world
-registry, validates mod negotiation and replicated entity state, enforces the
-declared authority policy, filters visibility and forwards packets. It does not
+registry, validates mod negotiation and replicated object properties, enforces
+the declared slot access policy, filters visibility and forwards packets. It does not
 run mod Lua, physics, AI, combat or win conditions.
 
 ## Documents
@@ -17,7 +17,7 @@ run mod Lua, physics, AI, combat or win conditions.
 | --- | --- |
 | [architecture.md](architecture.md) | process model, event loop, games/players/worlds, routing, backpressure, persistence |
 | [protocol.md](protocol.md) | TCP framing, handshake, capability negotiation, action catalog, payload layouts, legacy object flows |
-| [mod-entities.md](mod-entities.md) | mod manifest, entity type registry, typed game config, authority, entity store, visibility, host migration |
+| [mod-entities.md](mod-entities.md) | mod manifest, object type registry, typed game config, slot access, object store, visibility, host migration |
 | [operations.md](operations.md) | build, run, environment, Docker, logging, limits, operational behavior |
 | [testing.md](testing.md) | unit/integration/acceptance tests, UTF-8 loopback matrix, manual checklist |
 
@@ -28,7 +28,7 @@ run mod Lua, physics, AI, combat or win conditions.
 | [ru/README.md](ru/README.md) | индекс, быстрый старт, гарантии и ограничения |
 | [ru/architecture.md](ru/architecture.md) | модель процесса, event loop, игры/игроки/миры, маршрутизация, backpressure, сохранность состояния |
 | [ru/protocol.md](ru/protocol.md) | TCP-фрейминг, handshake, согласование возможностей, каталог action-ов, payload-ы, legacy-объекты |
-| [ru/mod-entities.md](ru/mod-entities.md) | манифест, реестр типов, типизированная конфигурация, authority, хранилище сущностей, видимость, смена хоста |
+| [ru/mod-entities.md](ru/mod-entities.md) | манифест, реестр типов, типизированная конфигурация, доступ слотов, хранилище объектов, видимость, смена хоста |
 | [ru/operations.md](ru/operations.md) | сборка, запуск, окружение, Docker, логи, лимиты, диагностика |
 | [ru/testing.md](ru/testing.md) | unit/integration/acceptance-тесты, UTF-8 loopback-матрица, ручной чек-лист |
 
@@ -46,7 +46,7 @@ Server is listening on: 0.0.0.0:2197
 ```
 
 A Vangers client connects with TCP, performs the protocol-6 handshake, probes
-capabilities through `SERVER_TIME_QUERY`, sends its mod manifest and entity
+capabilities through `SERVER_TIME_QUERY`, sends its mod manifest and object
 type registry, attaches to a game, then enters a world.
 
 ## Scope and guarantees
@@ -55,13 +55,13 @@ What the server guarantees:
 
 - one game id per configured game;
 - at most 30 player slots per game (`1..30`);
-- a frozen mod manifest and entity type registry per game;
-- a frozen typed game config per game;
-- schema validation for replicated entity state;
-- declared authority enforcement for create/update/delete;
-- per-viewer entity visibility;
-- deterministic host replacement when the host is removed;
-- bounded entity state, event log and outbound queues;
+- a frozen mod manifest and object type registry per game;
+- a frozen `VANGERS-GAMECONFIG/4` typed game config per game;
+- schema validation for replicated object properties;
+- slot access enforcement for create/update/delete;
+- per-viewer object visibility;
+- deterministic host replacement with object snapshot when the host is removed;
+- bounded object properties, event log and outbound queues;
 - protocol-6 compatibility for clients that do not use the extensions.
 
 What the server does **not** do:
@@ -86,11 +86,11 @@ What the server does **not** do:
 | `src/server/callback/*` | per-action handlers |
 | `src/client.rs` | TCP client, handshake, packet framing, outbound queues |
 | `src/protocol.rs` | action ids, packet framing |
-| `src/game/game.rs` | games, players, worlds, authority checks, host replacement |
+| `src/game/game.rs` | games, players, worlds, slot access checks, host replacement |
 | `src/game/config.rs` | legacy protocol-6 game config |
-| `src/game_config.rs` | typed game config and authority policy |
-| `src/mod_manifest.rs` | mod manifest parsing/hash/ack |
-| `src/mod_entity.rs` | entity type registry, entity store, codec, event log |
+| `src/game_config.rs` | typed game config `/4` and slot access policy |
+| `src/mod_manifest.rs` | mod manifest `/2` parsing/hash/ack |
+| `src/mod_entity.rs` | object type registry `/4`, object store, codec, event log |
 | `src/vanject.rs` | legacy object id encoding and object body |
 | `src/player/*` | player state, name/password, body, statistics |
 | `src/network_text.rs` | CP866/UTF-8 text projection and chat limits |

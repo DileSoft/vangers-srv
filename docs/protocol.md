@@ -52,7 +52,7 @@ body: comma-separated capability tokens
 The current client sends:
 
 ```text
-VANGERS-MODS/1,VANGERS-GAMECONFIG/3,VANGERS-ENTITIES/3
+VANGERS-MODS/2,VANGERS-OBJECTS/4,VANGERS-GAMECONFIG/4
 ```
 
 The server replies with:
@@ -68,16 +68,19 @@ the client is **not yet in a game**. Recognised tokens:
 | Token | Client flag |
 | --- | --- |
 | `VANGERS-UTF8/1` | `unicode_text` |
-| `VANGERS-MODS/1` | `supports_mods` |
-| `VANGERS-GAMECONFIG/3` | `supports_game_config` |
-| `VANGERS-ENTITIES/3` | `supports_entities` |
+| `VANGERS-MODS/2` | `supports_mods` |
+| `VANGERS-OBJECTS/4` | `supports_objects` |
+| `VANGERS-GAMECONFIG/4` | `supports_game_config` |
 
 The client checks for the token substring in the extra bytes. A client with
 mods loaded refuses to connect if the server does not echo the corresponding
-capability.
+capability. Older `/1`, `/3` and `/3` capability strings are not recognised.
 
 Capabilities are latched once. A client already attached to a game cannot
-enable a new extension by sending another probe.
+enable a new extension by sending another probe. Attaching to a game with
+non-empty manifest, object types or mod game config requires the matching new
+capabilities; a client that never negotiated them is rejected with a
+capability-missing error.
 
 ## 4. Action catalog
 
@@ -137,13 +140,14 @@ enable a new extension by sending another probe.
 | `0xD9` | `ITEM_REMOVED` | item removed |
 | `0xDA` | `MOD_MANIFEST_ACK` | manifest accepted/rejected |
 | `0xDB` | `GAME_CONFIG_RESPONSE` | typed game config |
-| `0xDC` | `ENTITY_TYPES_ACK` | type registry accepted/rejected |
-| `0xDD` | `ENTITY_CREATED` | full entity record |
-| `0xDE` | `ENTITY_UPDATED` | full entity record |
-| `0xDF` | `ENTITY_REMOVED` | entity id (8 bytes) |
-| `0xE0` | `ENTITY_SNAPSHOT` | full entity record during world entry |
+| `0xDC` | `ENTITY_TYPES_ACK` | object type registry accepted/rejected |
+| `0xDD` | `ENTITY_CREATED` | `u32 client_seq` + full object record |
+| `0xDE` | `ENTITY_UPDATED` | full object record |
+| `0xDF` | `ENTITY_REMOVED` | object id (8 bytes) |
+| `0xE0` | `ENTITY_SNAPSHOT` | full object record during world entry/host migration |
 | `0xE3` | `Z_TIME_RESPONSE` | server Unix time (zmod) |
 | `0xE6` | `HOST_CHANGED` | new host station (1 byte) |
+| `0xE7` | `OBJECT_REJECTED` | create/update/delete rejection with code and message |
 
 ## 5. Game negotiation
 
@@ -158,8 +162,11 @@ enable a new extension by sending another probe.
 Checks for a join:
 
 - the game exists;
-- the client's manifest content equals the frozen manifest;
-- the client's entity type registry equals the frozen registry;
+- the client negotiated the capabilities required by the game content;
+- the client's manifest content equals the frozen manifest (mismatch errors
+  name the differing mod and field);
+- the client's object type registry equals the frozen registry (mismatch
+  errors name the differing object type and property);
 - a free player slot exists (`1..30`).
 
 On success:
@@ -182,9 +189,9 @@ The player is not in a world yet. `SET_WORLD` follows.
 
 `RESTORE_CONNECTION` body: `u32 game_id, u8 player_id`.
 
-- The manifest must match the game.
-- The entity type registry is not re-checked on restore; it was checked on the
-  original attach.
+- The client must have the required capabilities.
+- The manifest and object type registry must match the game; a mismatch is
+  logged with the differing mod/object type and returns `0`.
 - The player is found by bind id.
 - The player is moved to the new client id, the disconnect deadline is cleared
   and the host role follows the player.
@@ -203,7 +210,7 @@ repeat:
   C-string "[Rust-SRV] <name>: <players> <M|V|P|R|?> <uptime>"
 ```
 
-Only configured games are listed. A client without `VANGERS-MODS/1` does not
+Only configured games are listed. A client without `VANGERS-MODS/2` does not
 see games whose manifest is non-empty.
 
 ### 5.4 Player list
@@ -280,15 +287,18 @@ The server accepts the padding.
 
 A typed config is accepted only if:
 
-- the client advertised `VANGERS-GAMECONFIG/3`;
+- the client advertised `VANGERS-GAMECONFIG/4`;
 - the legacy block is longer than 44 bytes;
-- the typed payload parses, its declared hash matches, and its authority
-  policy is valid.
+- the `/4` payload parses and validates (`slots`, `access`, `default_access`,
+  setting schema/values, hashes).
 
-A non-capable client that appends typed bytes is rejected.
+A non-capable client that appends typed bytes is rejected. If the client sends
+only the legacy block, the server synthesizes the `/4` config from `ServerData`
+(base mode settings, empty slots/access, zero mod hashes).
 
-`SET_GAME_DATA` can be called only once per game. The caller becomes the host.
-The game name and both configs are stored.
+`SET_GAME_DATA` can be called only once per game. The caller becomes the host
+and the host role follows its player on restore. The game name and both configs
+are stored.
 
 ### 6.2 Get game data
 
@@ -304,25 +314,42 @@ The typed config is not included here; use `GAME_CONFIG_QUERY`.
 ### 6.3 Typed game config query
 
 `GAME_CONFIG_QUERY` body: empty. It requires the capability and a configured
-game. Response `GAME_CONFIG_RESPONSE` body is the typed config:
+game. Response `GAME_CONFIG_RESPONSE` body is the `VANGERS-GAMECONFIG/4`
+payload:
 
 ```text
-u16 version (1)
-string mode_name
-u16 mode_version
-u64 rng_seed
-u64 rules_hash
-u16 field_count
-repeat:
+u16 format (4)
+string multiplayer_mode_name
+u16 multiplayer_mode_version
+u16 slot_count
+  string slot
+  string object_name
+u16 access_count
+  string slot
+  u8 create (1 owner, 2 host, 3 everyone)
+  u8 update
+  u8 delete
+u8 default_access
+u16 settings_schema_count
   string name
   u8 type (1 int, 2 bool, 3 text)
+  i64 min
+  i64 max
+  u16 max_text
+u16 settings_values_count
+  string name
+  u8 type
   i64 int_value
   string text_value
+u64 mod_schema_hash
+u64 behavior_hash
 ```
 
-`string` is `u16 length` + UTF-8 bytes. The server sorts fields by name and
-recomputes the FNV-1a `rules_hash` on read and write. The client builds its
-local config and compares the whole content.
+`string` is `u16 length` + UTF-8 bytes. `slots` and `access` are sorted by
+`slot`; `settings_schema` and `settings_values` are sorted by `name`. The
+server interprets only `slots`, `access` and `default_access` for object
+access; `settings_*` and the two aggregate hashes are validated, stored and
+served. `rules_hash` is derived locally by both sides and is not on the wire.
 
 ## 7. World and player flows
 
@@ -510,24 +537,34 @@ The client uses the old id to replace its local item record.
 
 ## 9. Mod protocol payloads
 
-### 9.1 Mod manifest
+### 9.1 Mod manifest (`VANGERS-MODS/2`)
 
 `MOD_MANIFEST`:
 
 ```text
-u16 version (1)
+u16 version (2)
 u32 game_id
 u16 entry_count
-u64 aggregate_hash
+u64 manifest_hash
 repeat:
   string name
   string version
-  u64 content_hash
+  u64 package_hash
   u8 flags
+  u16 requires_count
+  repeat: string requires
+  u16 dependency_count
+  repeat:
+    string name
+    string op
+    string version
 ```
 
-Entries are sorted by `(name, version)` before hashing. The aggregate hash is
-FNV-1a over each entry's name, version, content hash and flags.
+Entries are sorted by `(name, version)` before hashing; `requires` is sorted
+and dependencies by `(name, op, version)`. A dependency is hashed as
+`name` (empty `op`) or `name op version`. The aggregate `manifest_hash` is
+FNV-1a over each entry's name, version, `package_hash`, flags, requires list
+and dependency list.
 
 `MOD_MANIFEST_ACK` (14 bytes):
 
@@ -540,11 +577,12 @@ u8 reason (0 none, 1 unknown game, 2 mismatch, 3 in game, 4 malformed)
 
 `game_id = 0` accepts and stores the manifest on the client. A non-zero id
 compares against the game's frozen manifest. A malformed payload gets a
-rejected ack with reason 4. A client already in a game gets reason 3.
+rejected ack with reason 4. A client already in a game gets reason 3. The
+server requires `VANGERS-MODS/2` capability for this request.
 
-### 9.2 Entity type registry
+### 9.2 Object type registry (`VANGERS-OBJECTS/4`)
 
-`ENTITY_TYPES`:
+`ENTITY_TYPES` (wire action name retained for client compatibility):
 
 ```text
 u32 game_id
@@ -552,20 +590,24 @@ u16 type_count
 repeat:
   string name
   u16 version
-  u8 flags
-  u64 content_hash
-  u16 schema_count
-  repeat:
+  u8  visible_to (1 same_world, 2 owner, 3 team, 4 everyone)
+  u8  has_team
+  u8  team                    only when has_team = 1
+  u16 property_count
     string name
-    u8 type (1 int, 2 bool, 3 text)
-    i64 min_value
-    i64 max_value
-    u16 max_text
-    u8 flags (bit 0 required, bit 1 opaque)
+    u8   type (1 int, 2 bool, 3 text)
+    u8   has_min; i64 min     int only (has_min=1 for int, 0 otherwise)
+    u8   has_max; i64 max     int only
+    u8   has_max_text; u16 max_text  text only
+    u8   required
+    u8   opaque
+  u64 content_hash
 ```
 
-The server seals the registry: names are validated, symbols are assigned in
-sorted-name order, duplicate names and invalid schemas are rejected.
+Types are sorted by `name`; properties are sorted by `name`. Symbol ids are
+the sorted-name indices. `content_hash` is FNV-1a over the normalized
+`ObjectTypeRecord` without the hash field; the server verifies it matches.
+`visible_to`, `team`, properties and the hash are all compared across peers.
 
 `ENTITY_TYPES_ACK` (11 bytes):
 
@@ -575,11 +617,12 @@ u16 count
 u64 hash
 ```
 
-`game_id = 0` accepts and stores the registry on the client. A non-zero id
-compares it with the game's frozen registry. A malformed payload returns status
-2.
+`hash` is the aggregate FNV-1a over the sealed registry. `game_id = 0` accepts
+and stores the registry on the client. A non-zero id compares it with the
+game's frozen registry. A malformed payload or changed type/content hash
+returns status 2.
 
-### 9.3 Entity create
+### 9.3 Object create
 
 `ENTITY_CREATE`:
 
@@ -591,10 +634,13 @@ u16 world
 i32 x
 i32 y
 i16 radius
-u16 field_count
+u8  visible_to (1..4)
+u8  has_team
+u8  team                    only when has_team = 1
+u16 property_count
 repeat:
   string name
-  u8 type
+  u8 type (1 int, 2 bool, 3 text)
   i64 int_value
   string text_value
 ```
@@ -602,18 +648,21 @@ repeat:
 The server:
 
 - requires the sender to be in a game and a world;
-- requires the frozen type registry;
-- checks `type_symbol` and `type_version`;
-- validates the state against the type schema;
-- validates `visibility`/`team`;
-- checks the create authority for the role;
-- allows the host to create a host-authority entity in another stage world;
+- requires the frozen object type registry and checks `type_symbol`,
+  `type_version`;
+- validates `properties` against the type schema (names, types, ranges,
+  text length, required, opaque, limits);
+- validates top-level `visible_to`/`team`;
+- checks the active game config's slot `access` for create (side-mod types use
+  `default_access`);
+- allows the host to create a host-access object in another world when the
+  type's create access is `Host`;
 - uses idempotent `(owner, client_seq)` create.
 
-On success it sends `ENTITY_CREATED` with the full record to every visible
-player, including the creator.
+On success it sends `ENTITY_CREATED` (`u32 client_seq` followed by the full
+record) to every visible player, including the creator.
 
-### 9.4 Entity update
+### 9.4 Object update
 
 `ENTITY_UPDATE`:
 
@@ -623,24 +672,28 @@ u32 revision
 i32 x
 i32 y
 i16 radius
-u16 field_count
-fields...
+u8  visible_to
+u8  has_team
+u8  team                    only when has_team = 1
+u16 property_count
+properties...
 ```
 
 The server:
 
-- requires the entity to exist;
-- requires `revision == stored.revision`;
-- checks the stored role and the incoming role against the update policy;
-- rejects a world-visibility entity outside the player's world;
-- validates the incoming state against the schema (the client bridge merges
-  partial Lua updates into a full state before sending);
+- requires the object to exist;
+- requires `revision == stored.revision` (`stale_revision` otherwise);
+- checks the stored type's update access;
+- rejects a `same_world` object outside the player's world; `owner`/`team`/
+  `everyone` objects can be updated across worlds;
+- validates the incoming properties against the schema (the client bridge
+  merges partial Lua updates into a full property list before sending);
 - increments the revision on success.
 
 On success it sends `ENTITY_UPDATED` with the full record to every visible
 player, including the sender. A rejected update does not bump the revision.
 
-### 9.5 Entity delete
+### 9.5 Object delete
 
 `ENTITY_DELETE`:
 
@@ -648,14 +701,14 @@ player, including the sender. A rejected update does not bump the revision.
 u64 id
 ```
 
-The server checks the stored role's delete authority, removes the record and
-sends `ENTITY_REMOVED` (`u64 id`) to every visible player. Delete does not
-check the world, so an owner can clean up a global entity after changing
-worlds.
+The server requires the object to exist and checks the stored type's delete
+access; it does not check the world. On success it removes the record and
+sends `ENTITY_REMOVED` (`u64 id`) to every visible player.
 
-### 9.6 Entity records
+### 9.6 Object records
 
-`ENTITY_CREATED`, `ENTITY_UPDATED` and `ENTITY_SNAPSHOT` share the full record:
+`ENTITY_UPDATED`, `ENTITY_SNAPSHOT` and the record part of `ENTITY_CREATED`
+share the full object record:
 
 ```text
 u64 id
@@ -667,19 +720,42 @@ i32 x
 i32 y
 i16 radius
 u32 revision
-u16 field_count
-fields...
+u8  visible_to
+u8  has_team
+u8  team                    only when has_team = 1
+u16 property_count
+properties...
 ```
 
-`owner` is the station (player bind id), not the client id.
+`owner` is the station (player bind id), not the client id. `ENTITY_CREATED`
+prepends `u32 client_seq`; the client keeps the creation pending until this
+event binds the server-assigned id.
 
-### 9.7 Host change
+### 9.7 Object rejection
+
+`OBJECT_REJECTED` (`0xE7`) payload:
+
+```text
+u8     operation            1 create, 2 update, 3 delete
+u32    client_seq           create client sequence
+u64    object_id            update/delete object id
+string code                 limit 64 bytes
+string message              limit 256 bytes
+```
+
+Codes include `unknown_object_type`, `property_violation`, `not_authorized`,
+`stale_revision`, `object_not_found`, `limit_exceeded`. A rejected mutation
+never bumps the revision.
+
+### 9.8 Host change and snapshot
 
 `HOST_CHANGED` body: `u8 new_host_station`.
 
-The client compares it with its own station to update `network_game_is_host`.
-The new host is the first remaining player in a world, falling back to join
-order.
+The client compares it with its own station to update `network_game_is_host`
+and call `on_host_start`. The new host is the first remaining player in a
+world, falling back to join order. After `HOST_CHANGED` the server sends
+`ENTITY_SNAPSHOT` records visible to the new host so it can restore durable
+state from replicated objects.
 
 ## 10. Error and rejection behavior
 
@@ -687,9 +763,9 @@ order.
   `ATTACH_TO_GAME`) return an explicit response.
 - Legacy object handlers log a warning/error and send nothing on rejection.
   The client may retry or ignore the object.
-- Mod entity create/update/delete have no per-request error packet. A rejected
-  intent is logged on the server and on the client; the entity simply does not
-  appear or change.
+- Object create/update/delete failures send `OBJECT_REJECTED` to the caller
+  with a stable code and a message naming the type/property when applicable;
+  the server also logs the error.
 - Malformed packets are logged and dropped.
 - An unknown action is logged as `NotImplementedAction`.
 - The server never closes a socket just because a gameplay action was
@@ -702,16 +778,18 @@ A legacy client:
 - performs the same handshake and `SERVER_TIME_QUERY` without capability
   tokens;
 - receives plain time responses and CP866 text;
-- does not send a manifest or entity types;
-- can create/join games with an empty manifest and empty registry;
-- cannot join a game with modded content.
+- does not send a manifest or object registry;
+- can create/join games with an empty manifest, empty registry and base game
+  config;
+- cannot join a game with modded manifest/objects/config.
 
 A modded client:
 
-- advertises the capabilities;
-- sends the manifest and registry before attach;
+- advertises `VANGERS-MODS/2`, `VANGERS-OBJECTS/4` and
+  `VANGERS-GAMECONFIG/4`;
+- sends the manifest and object registry before attach;
 - verifies the frozen manifest, registry and typed config;
-- uses legacy objects for players/items and entities for mod state.
+- uses legacy objects for players/items and `VANGERS-OBJECTS/4` for mod
+  objects.
 
-The base protocol is unchanged; the extensions are additional packets and
-fields that legacy clients never send or receive.
+The server never reads Lua or TOML; all mod declarations arrive over the wire.

@@ -58,12 +58,12 @@ acceptance-тест.
 | Тест | Что покрывает |
 | --- | --- |
 | `server::callback::set_game_data::tests::stores_typed_config_appended_after_legacy` | сохранение типизированной конфигурации |
-| `server::callback::set_game_data::tests::accepts_plain_legacy_with_union_padding` | padding legacy-блока 44 байта |
+| `server::callback::set_game_data::tests::accepts_plain_legacy_with_union_padding_and_builds_v4_config` | padding legacy-блока 44 байта |
 | `server::callback::set_game_data::tests::rejects_typed_config_without_capability` | гейт capability |
 | `server::callback::game_config_query::tests::returns_the_stored_typed_config` | запрос конфигурации |
 | `server::callback::game_config_query::tests::rejects_clients_without_the_capability` | гейт запроса |
-| `game_config::tests::parses_declarative_authority_policy` | поля authority |
-| `game_config::tests::rejects_invalid_authority_policy` | невалидная политика |
+| `game_config::tests::access_matrix_covers_all_values_and_operations` | матрица доступа |
+| `game_config::tests::rejects_invalid_configs_with_named_field` | ошибки с именем поля |
 | `game_config::tests::legacy_typed_config_keeps_self_authority` | legacy-значение по умолчанию |
 
 ### 2.4 Манифест модов и реестр типов
@@ -78,7 +78,7 @@ acceptance-тест.
 | `server::callback::mod_manifest::tests::accepted_manifest_is_stored_on_client` | манифест клиента |
 | `server::callback::mod_manifest::tests::existing_game_rejects_a_different_manifest` | зафиксированный манифест |
 | `server::callback::entity_types::tests::accepts_a_new_registry_and_stores_it_on_the_client` | pending-реестр |
-| `server::callback::entity_types::tests::rejects_a_changed_state_schema_for_the_same_type` | хеш схемы |
+| `server::callback::entity_types::tests::rejects_a_changed_schema_for_the_same_type` | хеш схемы |
 | `server::callback::entity_types::tests::rejects_a_different_registry_for_an_existing_game` | зафиксированный реестр |
 
 ### 2.5 Хранилище сущностей
@@ -89,9 +89,9 @@ acceptance-тест.
 | `mod_entity::tests::create_update_delete_and_generation_reuse` | id/поколения/ревизия |
 | `mod_entity::tests::repeated_client_sequence_reuses_the_live_entity` | идемпотентный create |
 | `mod_entity::tests::type_content_hash_changes_the_registry_hash` | content hash |
-| `mod_entity::tests::state_schema_changes_registry_content_and_hash` | хеш схемы |
+| `mod_entity::tests::type_content_hash_changes_the_registry_hash` | хеш схемы |
 | `mod_entity::tests::schema_validation_rejects_bad_state_without_mutating_the_store` | правила схемы |
-| `mod_entity::tests::seal_rejects_invalid_state_schemas` | закрытие схем |
+| `mod_entity::tests::seal_rejects_invalid_schemas_and_content_hashes` | закрытие схем |
 | `mod_entity::tests::snapshot_filters_world_and_owner_cleanup_keeps_world_entities` | снапшот/очистка |
 | `mod_entity::tests::event_log_replays_to_the_same_state_and_hash` | replay |
 | `mod_entity::tests::bounded_event_log_replays_from_the_retained_window` | сжатие |
@@ -103,9 +103,9 @@ acceptance-тест.
 | --- | --- |
 | `server::callback::entity_create::tests::host_authority_rejects_non_host_creates` | host create |
 | `server::callback::entity_create::tests::host_authority_rejects_non_host_updates_and_deletes` | host update/delete |
-| `server::callback::entity_create::tests::self_authority_rejects_cross_owner_updates` | self update |
+| `server::callback::entity_create::tests::owner_authority_rejects_cross_owner_updates_and_allows_owner` | self update |
 | `server::callback::entity_create::tests::shared_authority_allows_cross_owner_updates` | shared update |
-| `server::callback::entity_create::tests::host_can_create_stage_entities_in_another_world` | межмировой host |
+| `server::callback::entity_create::tests::host_can_create_stage_objects_in_another_world` | межмировой host |
 | `server::callback::entity_create::tests::non_host_cannot_create_in_another_world` | межмировой отказ |
 | `server::callback::entity_create::tests::owner_visibility_filters_entity_create_relay` | видимость owner |
 | `server::callback::set_world::tests::entity_snapshot_filters_owner_and_team_visibility` | видимость снапшота |

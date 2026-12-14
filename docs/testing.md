@@ -57,13 +57,13 @@ Current test binaries:
 | Test | Covers |
 | --- | --- |
 | `server::callback::set_game_data::tests::stores_typed_config_appended_after_legacy` | typed config storage |
-| `server::callback::set_game_data::tests::accepts_plain_legacy_with_union_padding` | 44-byte legacy padding |
+| `server::callback::set_game_data::tests::accepts_plain_legacy_with_union_padding_and_builds_v4_config` | 44-byte legacy padding |
 | `server::callback::set_game_data::tests::rejects_typed_config_without_capability` | capability gate |
 | `server::callback::game_config_query::tests::returns_the_stored_typed_config` | config query |
 | `server::callback::game_config_query::tests::rejects_clients_without_the_capability` | query gate |
-| `game_config::tests::parses_declarative_authority_policy` | authority fields |
-| `game_config::tests::rejects_invalid_authority_policy` | invalid policy |
-| `game_config::tests::legacy_typed_config_keeps_self_authority` | legacy default |
+| `game_config::tests::access_matrix_covers_all_values_and_operations` | slot access matrix |
+| `game_config::tests::rejects_invalid_configs_with_named_field` | named config errors |
+| `game_config::tests::cxx_golden_hash_matches` | v4 golden hash |
 
 ### 2.4 Mod manifest and type registry
 
@@ -77,7 +77,7 @@ Current test binaries:
 | `server::callback::mod_manifest::tests::accepted_manifest_is_stored_on_client` | client manifest |
 | `server::callback::mod_manifest::tests::existing_game_rejects_a_different_manifest` | frozen manifest |
 | `server::callback::entity_types::tests::accepts_a_new_registry_and_stores_it_on_the_client` | pending registry |
-| `server::callback::entity_types::tests::rejects_a_changed_state_schema_for_the_same_type` | schema hash |
+| `server::callback::entity_types::tests::rejects_a_changed_schema_for_the_same_type` | schema hash |
 | `server::callback::entity_types::tests::rejects_a_different_registry_for_an_existing_game` | frozen registry |
 
 ### 2.5 Entity store
@@ -88,23 +88,23 @@ Current test binaries:
 | `mod_entity::tests::create_update_delete_and_generation_reuse` | ids/generations/revision |
 | `mod_entity::tests::repeated_client_sequence_reuses_the_live_entity` | idempotent create |
 | `mod_entity::tests::type_content_hash_changes_the_registry_hash` | content hash |
-| `mod_entity::tests::state_schema_changes_registry_content_and_hash` | schema hash |
-| `mod_entity::tests::schema_validation_rejects_bad_state_without_mutating_the_store` | schema rules |
-| `mod_entity::tests::seal_rejects_invalid_state_schemas` | schema sealing |
+| `mod_entity::tests::type_content_hash_changes_the_registry_hash` | schema hash |
+| `mod_entity::tests::schema_validation_rejects_bad_state_without_mutating_the_store` | property schema rules |
+| `mod_entity::tests::seal_rejects_invalid_schemas_and_content_hashes` | schema/content-hash sealing |
 | `mod_entity::tests::snapshot_filters_world_and_owner_cleanup_keeps_world_entities` | snapshot/cleanup |
 | `mod_entity::tests::event_log_replays_to_the_same_state_and_hash` | replay |
 | `mod_entity::tests::bounded_event_log_replays_from_the_retained_window` | compaction |
 | `mod_entity::tests::event_log_hash_detects_divergence` | divergent stream |
 
-### 2.6 Authority and relay
+### 2.6 Slot access and relay
 
 | Test | Covers |
 | --- | --- |
 | `server::callback::entity_create::tests::host_authority_rejects_non_host_creates` | host create |
 | `server::callback::entity_create::tests::host_authority_rejects_non_host_updates_and_deletes` | host update/delete |
-| `server::callback::entity_create::tests::self_authority_rejects_cross_owner_updates` | self update |
+| `server::callback::entity_create::tests::owner_authority_rejects_cross_owner_updates_and_allows_owner` | self update |
 | `server::callback::entity_create::tests::shared_authority_allows_cross_owner_updates` | shared update |
-| `server::callback::entity_create::tests::host_can_create_stage_entities_in_another_world` | cross-world host |
+| `server::callback::entity_create::tests::host_can_create_stage_objects_in_another_world` | cross-world host |
 | `server::callback::entity_create::tests::non_host_cannot_create_in_another_world` | cross-world denial |
 | `server::callback::entity_create::tests::owner_visibility_filters_entity_create_relay` | owner visibility |
 | `server::callback::set_world::tests::entity_snapshot_filters_owner_and_team_visibility` | snapshot visibility |
@@ -133,17 +133,17 @@ is the end-to-end relay test. It uses two in-memory clients and the real
 
 1. both clients present the same manifest and type registry;
 2. client A creates the game and configures `example:snake` with the typed
-   config and authority rules;
+   config and slot access rules;
 3. client B joins;
-4. B tries to create a host-authority checkpoint; the server rejects it;
+4. B tries to create a host-access checkpoint; the server rejects it;
 5. A sends an invalid create with `client_seq = 1`; it is rejected and does not
    consume the sequence;
 6. A creates nine checkpoints with the same `client_seq` values; both clients
-   receive nine `ENTITY_CREATED` packets;
-7. repeating `client_seq = 1` does not duplicate the entity;
+   receive nine `ENTITY_CREATED` packets with `client_seq`;
+7. repeating `client_seq = 1` does not duplicate the object;
 8. B creates its own `progress` entity and updates `expected = 1`; A receives
    the update with revision 2;
-9. A tries to rewrite B's progress; the self-authority check rejects it and the
+9. A tries to rewrite B's progress; the owner access check rejects it and the
    revision stays 2;
 10. B advances to `expected = 2` and then the `-1` finished sentinel; the
     schema accepts both and A receives the final update.

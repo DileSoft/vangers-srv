@@ -91,9 +91,9 @@ English version: [../architecture.md](../architecture.md).
 | `connection` | `Connected`, `Authenticated(protocol)`, `Disconnected`, `Updated(packet)` |
 | `protocol` | согласованный протокол (сейчас 6) |
 | `unicode_text` | принят `VANGERS-UTF8/1` |
-| `supports_mods` | принят `VANGERS-MODS/1` |
-| `supports_game_config` | принят `VANGERS-GAMECONFIG/3` |
-| `supports_entities` | принят `VANGERS-ENTITIES/3` |
+| `supports_mods` | принят `VANGERS-MODS/2` |
+| `supports_game_config` | принят `VANGERS-GAMECONFIG/4` |
+| `supports_objects` | принят `VANGERS-OBJECTS/4` |
 | `mod_manifest` | последний принятый манифест |
 | `pending_entity_types` | реестр типов, предложенный до attach |
 | исходящие очереди | надёжная очередь, последний `SERVER_TIME`, последние обновления по объектам |

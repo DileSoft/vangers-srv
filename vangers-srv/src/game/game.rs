@@ -243,19 +243,13 @@ impl Game {
 
     /// Stores an already parsed legacy config and an optional typed config
     /// appended by a capability-gated client.
-    pub fn set_config(
-        &mut self,
-        config: Config,
-        typed: Option<GameConfig>,
-    ) -> Result<(), &'static str> {
+    pub fn set_config(&mut self, config: Config, typed: Option<GameConfig>) -> Result<(), String> {
         if self.is_configured() {
-            return Err("already configured");
+            return Err("already configured".to_owned());
         }
 
         let typed = typed.unwrap_or_else(|| GameConfig::from_legacy(&config));
-        if let Err(error) = typed.validate() {
-            return Err(Box::leak(error.to_string().into_boxed_str()));
-        }
+        typed.validate().map_err(|error| error.to_string())?;
         self.game_config = Some(typed);
         self.config = Some(config);
         Ok(())

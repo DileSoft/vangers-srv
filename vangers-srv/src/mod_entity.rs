@@ -394,7 +394,7 @@ impl EntityTypeRegistry {
                 hash_property(&mut hash, property);
             }
         }
-        normalize_hash(hash)
+        hash
     }
 
     pub fn same_content(&self, other: &Self) -> bool {

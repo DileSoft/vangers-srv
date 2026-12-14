@@ -125,11 +125,11 @@ mod tests {
             flags(true, true, true, true)
         );
         assert_eq!(
-            requested_capabilities(b"VANGERS-MODS/10"),
+            requested_capabilities(b"VANGERS-OTHER/1"),
             flags(false, false, false, false)
         );
         assert_eq!(
-            requested_capabilities(b"VANGERS-MODS/2,VANGERS-OBJECTS/3"),
+            requested_capabilities(b"VANGERS-MODS/2,VANGERS-OBJECTS/9"),
             flags(false, true, false, false)
         );
     }

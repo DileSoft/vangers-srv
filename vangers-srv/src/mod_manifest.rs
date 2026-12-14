@@ -453,10 +453,6 @@ impl ModManifestAck {
     }
 }
 
-fn normalize_hash(hash: u64) -> u64 {
-    if hash == 0 { 1 } else { hash }
-}
-
 fn compute_hash(entries: &[ModEntry]) -> u64 {
     let mut hash = FNV_OFFSET;
     for entry in entries {
@@ -473,7 +469,7 @@ fn compute_hash(entries: &[ModEntry]) -> u64 {
             hash_string(&mut hash, &dependency.normalized());
         }
     }
-    normalize_hash(hash)
+    hash
 }
 
 fn push_string(out: &mut Vec<u8>, value: &str) {
@@ -660,6 +656,40 @@ mod tests {
         let detail = server.mismatch_detail(&client).unwrap();
         assert!(detail.contains("example:snake"), "{detail}");
         assert!(detail.contains("package_hash"), "{detail}");
+    }
+
+    #[test]
+    fn cross_language_manifest_hash_and_bytes_match_cpp() {
+        let manifest = ModManifest::new(
+            42,
+            vec![
+                ModEntry::new("example:snake", "1.0.0", 0x1111, 1)
+                    .with_requires(vec!["world.read".to_owned(), "content".to_owned()])
+                    .with_dependencies(vec![ModDependency::new("shared", ">=", "1.2.0")]),
+                ModEntry::new("base", "6", 0x2222, 0),
+            ],
+        );
+        assert_eq!(manifest.hash, 12_967_245_219_320_559_300);
+        assert_eq!(
+            manifest.to_bytes(),
+            from_hex(
+                "02002a0000000200c4f6fbd4d2e8f4b304006261736501003622220000000000000000000000\
+                 0d006578616d706c653a736e616b650500312e302e3011110000000000000102000700636f\
+                 6e74656e740a00776f726c642e726561640100060073686172656402003e3d0500312e322e30"
+            )
+        );
+        let parsed = ModManifest::from_bytes(&manifest.to_bytes()).unwrap();
+        assert_eq!(parsed, manifest);
+    }
+
+    fn from_hex(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16)
+                    .expect("valid hex")
+            })
+            .collect()
     }
 
     #[test]
