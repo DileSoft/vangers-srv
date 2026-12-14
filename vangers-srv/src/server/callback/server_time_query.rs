@@ -97,6 +97,67 @@ mod tests {
     }
 
     #[test]
+    fn server_time_query_echoes_new_capabilities_and_latches_flags() {
+        use crate::protocol::{Action, Packet};
+
+        let mut srv = Server::new(Default::default());
+        let client_id = 7;
+        let mut client = crate::client::test_client_with_id(client_id);
+        client.supports_mods = false;
+        client.supports_objects = false;
+        client.supports_game_config = false;
+        srv.clients.push(client);
+
+        let probe = b"VANGERS-MODS/2,VANGERS-OBJECTS/4,VANGERS-GAMECONFIG/4";
+        match srv
+            .server_time_query(&Packet::new(Action::SERVER_TIME_QUERY, probe), client_id)
+            .unwrap()
+        {
+            OnUpdateOk::Response(packet) => {
+                assert_eq!(packet.action, Action::SERVER_TIME);
+                let body = &packet.data[4..];
+                assert!(
+                    body.windows(crate::mod_manifest::CAPABILITY.len())
+                        .any(|w| w == crate::mod_manifest::CAPABILITY)
+                );
+                assert!(
+                    body.windows(crate::mod_entity::codec::CAPABILITY.len())
+                        .any(|w| w == crate::mod_entity::codec::CAPABILITY)
+                );
+                assert!(
+                    body.windows(crate::game_config::CAPABILITY.len())
+                        .any(|w| w == crate::game_config::CAPABILITY)
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let client = srv.clients.iter().find(|c| c.id == client_id).unwrap();
+        assert!(client.supports_mods);
+        assert!(client.supports_objects);
+        assert!(client.supports_game_config);
+
+        let mut unknown = crate::client::test_client_with_id(8);
+        unknown.supports_mods = false;
+        unknown.supports_objects = false;
+        unknown.supports_game_config = false;
+        srv.clients.push(unknown);
+        let response = srv
+            .server_time_query(
+                &Packet::new(Action::SERVER_TIME_QUERY, b"VANGERS-OTHER/1"),
+                8,
+            )
+            .unwrap();
+        match response {
+            OnUpdateOk::Response(packet) => assert_eq!(packet.data.len(), 4),
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let client = srv.clients.iter().find(|c| c.id == 8).unwrap();
+        assert!(!client.supports_mods);
+        assert!(!client.supports_objects);
+        assert!(!client.supports_game_config);
+    }
+
+    #[test]
     fn capability_list_is_parsed_exactly() {
         assert_eq!(
             requested_capabilities(b""),
